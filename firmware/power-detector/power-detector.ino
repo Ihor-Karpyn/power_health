@@ -33,7 +33,7 @@
 #include "lamp.h"
 #endif
 
-#define FW_VERSION "1.2.0"
+#define FW_VERSION "1.2.1"
 #define HOSTNAME "power-detector"  // у мережі: power-detector.local
 
 // Сервер може змінити інтервал у відповіді ({"interval_ms": ...}) — без перепрошивки

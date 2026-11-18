@@ -8,7 +8,8 @@
 //   зв'язок повернувся                                            — «Плавні лінії зверху», лишаються;
 //   за ≤ 30 хв відключення за графіком (outage_at у відповіді)     — український прапор, лишається.
 //
-// «Лишається» — доки власник сам не змінить режим лампи. Вимкнену лампу сигнали не вмикають.
+// «Лишається» — доки власник сам не змінить режим лампи. Сигнали вмикають і вимкнену лампу (рішення
+// власника); після «Заряду» вона знову гасне — повертається попередній стан.
 // Ефекти підбирали на сторінці-конструкторі; WLED 0.13 (ESP8266), JSON API /json/state.
 #pragma once
 
@@ -160,8 +161,6 @@ static bool isOurs(const String &st) {
 
 static bool snapshot(String &st) { return request("/json/state", "", &st) == 200 && st.startsWith("{\"on\":"); }
 
-static bool isOff(const String &st) { return st.startsWith("{\"on\":false"); }
-
 /**
  * Режим власника (не наш сигнал) — у флеш: якщо світло зникне з прапором на лампі, після «Заряду»
  * плата (вже після перезапуску) поверне саме його, а не прапор.
@@ -205,10 +204,6 @@ static bool show(Signal s, const char *why) {
   String st;
   if (!snapshot(st) || !ensureLeds()) {
     Serial.printf("lamp: unreachable, no \"%s\"\n", why);
-    return false;
-  }
-  if (isOff(st)) {
-    Serial.printf("lamp: off, no \"%s\"\n", why);
     return false;
   }
   rememberUser(st);
@@ -257,14 +252,10 @@ static bool chargeStep(int i, uint32_t &at, String &body) {
   return true;
 }
 
-/** true — готово (показ запущено або лампа вимкнена), false — лампа недоступна, спробувати пізніше */
+/** true — показ запущено, false — лампа недоступна, спробувати пізніше */
 static bool startCharge() {
   String st;
   if (!snapshot(st) || !ensureLeds()) return false;
-  if (isOff(st)) {
-    Serial.println("lamp: off, no charge show");
-    return true;
-  }
   rememberUser(st);
   // На лампі наш сигнал (напр. прапор, що світив усе відключення) — повертаємо режим власника до нього
   String target = st;
