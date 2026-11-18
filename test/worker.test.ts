@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { handleUpdate } from '../src/bot';
+import { handleUpdate, wifiQuality } from '../src/bot';
 import { runCron } from '../src/cron';
 import { checkSilence, handlePing, parsePing, type Ping } from '../src/device';
 import { formatDuration, formatEndTime, startOfDay } from '../src/format';
@@ -182,6 +182,28 @@ describe('power events (ESP32: ping = light, silence = no light)', () => {
     ctx.fetched.length = 0;
     await runCron(ctx, { full: false });
     expect(ctx.sent()).toEqual(['🔴 Світло зникло о 10:00\nСвітло було: ≈ менше хвилини']);
+  });
+
+  it('/status shows the board: online time, Wi-Fi and firmware on separate lines', async () => {
+    await startTracking();
+    ctx.advance(3 * HOUR + 12 * MIN);
+    await ping();
+    await command('/status');
+    expect(ctx.dm()[0]).toContain('📟 Плата онлайн 3 год 12 хв\n📶 Wi-Fi: ■■■□ добрий (-61 dBm)\n💾 Прошивка 1.1.1');
+
+    ctx.clear();
+    board = null;
+    ctx.advance(2 * MIN);
+    await command('/status');
+    expect(ctx.dm()[0]).toContain('📟 Плата офлайн з 13:12\n📶 Wi-Fi: ■■■□ добрий (-61 dBm)');
+  });
+
+  it('describes the Wi-Fi level in words', () => {
+    expect(wifiQuality(-45)).toBe('■■■■ відмінний');
+    expect(wifiQuality(-60)).toBe('■■■■ відмінний');
+    expect(wifiQuality(-70)).toBe('■■■□ добрий');
+    expect(wifiQuality(-71)).toBe('■■□□ слабкий');
+    expect(wifiQuality(-85)).toBe('■□□□ поганий');
   });
 
   it('stays quiet on regular pings', async () => {

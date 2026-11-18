@@ -9,7 +9,7 @@ import { inBackground, updatePinnedStatus } from './status-message';
 import { type TgChat, type TgMessage, type TgUpdate, type TgUser } from './telegram';
 
 const COMMANDS = [
-  { command: 'status', description: 'Що зараз зі світлом' },
+  { command: 'status', description: 'Status' },
   { command: 'stats', description: 'Статистика: 7 днів і 12 місяців' },
   { command: 'teststart', description: 'Debug on' },
   { command: 'teststop', description: 'Debug off' },
@@ -204,6 +204,12 @@ async function leave(ctx: Ctx, chatId: number): Promise<void> {
   }
 }
 
+/** Рівень Wi-Fi словами й шкалою (■ — як у статистиці): від -60 dBm і вище — відмінний */
+export function wifiQuality(rssi: number): string {
+  const [bars, word] = rssi >= -60 ? [4, 'відмінний'] : rssi >= -70 ? [3, 'добрий'] : rssi >= -80 ? [2, 'слабкий'] : [1, 'поганий'];
+  return `${'■'.repeat(bars)}${'□'.repeat(4 - bars)} ${word}`;
+}
+
 function helpText(): string {
   return ['Команди:', ...COMMANDS.map((c) => `/${c.command} — ${c.description}`), '', ACTIVATE_HINT].join('\n');
 }
@@ -229,13 +235,13 @@ async function statusText(ctx: Ctx): Promise<string> {
     lines.push("📟 Плата ще не виходила на зв'язок");
   } else {
     const silent = now - s.last_seen > silenceMs(ctx);
-    const details = [
-      s.device_rssi !== null ? `Wi-Fi ${s.device_rssi} dBm` : null,
-      s.device_fw ? `прошивка ${s.device_fw}` : null,
-      !silent && s.device_boot_ts !== null ? `працює ${formatDuration(now - s.device_boot_ts)}` : null,
-    ].filter(Boolean);
-    const head = silent ? `📟 Плата мовчить з ${formatTime(s.last_seen, tz, now)}` : "📟 Плата на зв'язку";
-    lines.push([head, ...details].join(' · '));
+    lines.push(
+      silent
+        ? `📟 Плата офлайн з ${formatTime(s.last_seen, tz, now)}`
+        : `📟 Плата онлайн${s.device_boot_ts !== null ? ` ${formatDuration(now - s.device_boot_ts)}` : ''}`,
+    );
+    if (s.device_rssi !== null) lines.push(`📶 Wi-Fi: ${wifiQuality(s.device_rssi)} (${s.device_rssi} dBm)`);
+    if (s.device_fw) lines.push(`💾 Прошивка ${s.device_fw}`);
   }
   if (s.dtek_street && s.dtek_house) {
     const res = await fetchAddressOutage(ctx, s.dtek_street, s.dtek_house, lineOf(s.schedule_group));
