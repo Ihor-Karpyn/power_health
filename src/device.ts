@@ -2,7 +2,7 @@ import { notify, notifyOwner, type Ctx } from './env';
 import { formatDuration, formatTime, localClock } from './format';
 import type { TrackedDtek } from './dtek';
 import { dtekForOutage, renderOff, type OffParts } from './outage-message';
-import { nextOutageLine, outageScheduleLine } from './schedule';
+import { nextOutageLine, outageScheduleLine, WARN_BEFORE } from './schedule';
 import { inBackground, updatePinnedStatus } from './status-message';
 import { getState, switchMode, updateState, type State } from './state';
 
@@ -231,6 +231,18 @@ async function erasePeriod(ctx: Ctx, s: State): Promise<boolean> {
       .bind(outer, prev.start_ts, prev.start_approx),
   ]);
   return true;
+}
+
+/**
+ * Підказка платі для лампи: відключення за графіком почнеться за ≤ WARN_BEFORE — плата вмикає попередження.
+ * `outage_at` (unix, с) — щоб плата попередила про кожне відключення один раз. Час — з кешу cron'а
+ * (next_outage_start), без запитів до SvitloPulse на кожен ping.
+ */
+export async function upcomingOutage(ctx: Ctx): Promise<{ outage_at: number; outage_in_min: number } | null> {
+  const start = (await getState(ctx.db)).next_outage_start;
+  const left = start === null ? 0 : start - ctx.now();
+  if (start === null || left <= 0 || left > WARN_BEFORE) return null;
+  return { outage_at: Math.round(start / 1000), outage_in_min: Math.ceil(left / 60_000) };
 }
 
 /** «13:05:12» за місцевим часом */

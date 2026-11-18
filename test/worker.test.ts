@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { handleUpdate, wifiQuality } from '../src/bot';
 import { runCron } from '../src/cron';
-import { checkSilence, handlePing, parsePing, type Ping } from '../src/device';
+import { checkSilence, handlePing, parsePing, upcomingOutage, type Ping } from '../src/device';
 import { formatDuration, formatEndTime, startOfDay } from '../src/format';
 import { route } from '../src/index';
 import { getState } from '../src/state';
@@ -1143,6 +1143,35 @@ describe('channel extras: warnings, tomorrow schedule, pinned status', () => {
     });
   });
 
+  describe('lamp hint in the ping reply (outage soon)', () => {
+    it('tells the board about a scheduled outage within 30 minutes, from the cron cache', async () => {
+      await cronAt(at(5, 10, 25));
+      expect((await getState(ctx.db)).next_outage_start).toBe(at(5, 11));
+      expect(await upcomingOutage(ctx)).toBeNull(); // ще 35 хв
+
+      ctx.setNow(at(5, 10, 31)); // між прогонами cron: час рахується від кешу
+      expect(await upcomingOutage(ctx)).toEqual({ outage_at: at(5, 11) / 1000, outage_in_min: 29 });
+
+      ctx.setNow(at(5, 11, 1)); // відключення вже мало початись — підказки немає
+      expect(await upcomingOutage(ctx)).toBeNull();
+      await cronAt(at(5, 11, 5));
+      expect((await getState(ctx.db)).next_outage_start).toBe(at(5, 21, 30));
+    });
+
+    it('gives no hint during emergency outages and keeps the last known start if SvitloPulse is down', async () => {
+      await cronAt(at(5, 10, 25));
+      ctx.scheduleDown = true;
+      await cronAt(at(5, 10, 30));
+      expect(await upcomingOutage(ctx)).toEqual({ outage_at: at(5, 11) / 1000, outage_in_min: 30 });
+
+      ctx.scheduleDown = false;
+      ctx.groups[KEY] = { ...ctx.groups[KEY], class: 'emergency', plan_status: 'emergency' };
+      await cronAt(at(5, 10, 35));
+      expect((await getState(ctx.db)).next_outage_start).toBeNull();
+      expect(await upcomingOutage(ctx)).toBeNull();
+    });
+  });
+
   describe("tomorrow's schedule at 22:00", () => {
     const tomorrow = { status: 'applies', slots: [slot('02:00', '08:30', 6), slot('11:00', '18:30', 6), slot('21:30', '00:00', 6, 7)] };
 
@@ -1337,6 +1366,16 @@ describe('HTTP routes', () => {
     const res = await post('/device/ping', PING, { 'x-device-key': 'device-secret' });
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true, result: 'initialized', interval_ms: 10_000 });
+    // Скоро відключення за графіком — підказка для лампи
+    await ctx.db.prepare('UPDATE state SET next_outage_start = ? WHERE id = 1').bind(T0 + 20 * MIN).run();
+    const soon = await post('/device/ping', { ...PING, seq: 2 }, { 'x-device-key': 'device-secret' });
+    expect(await soon.json()).toEqual({
+      ok: true,
+      result: 'unchanged',
+      interval_ms: 10_000,
+      outage_at: (T0 + 20 * MIN) / 1000,
+      outage_in_min: 20,
+    });
     expect(await getState(ctx.db)).toMatchObject({ mode: 'on', mode_since: T0 - 3000, device_boot_id: '1a2b3c4d', device_fw: '1.1.1' });
     expect((await post('/device/ping', { uptime_ms: 1 }, { 'x-device-key': 'device-secret' })).status).toBe(400);
   });

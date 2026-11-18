@@ -44,6 +44,8 @@ export interface State {
   device_reset: string | null;
   device_rssi: number | null;
   device_fw: string | null;
+  /** Найближчий початок відключення за графіком (ms), без аварійних; оновлює cron — для лампи через плату */
+  next_outage_start: number | null;
 }
 
 export async function getState(db: D1Database): Promise<State> {

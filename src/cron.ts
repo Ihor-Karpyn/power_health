@@ -3,7 +3,17 @@ import { notify, notifyOwner, type Ctx } from './env';
 import { formatDuration, localClock, localDate, zonedMidnight } from './format';
 import { getState, updateState, type State } from './state';
 import { refreshOutageMessage } from './outage-message';
-import { fetchGroup, fetchPlan, isEmergency, midnightNote, offIntervals, tomorrowText, warningText, type GroupInfo } from './schedule';
+import {
+  fetchGroup,
+  fetchPlan,
+  isEmergency,
+  midnightNote,
+  offIntervals,
+  tomorrowText,
+  WARN_BEFORE,
+  warningText,
+  type GroupInfo,
+} from './schedule';
 import { updatePinnedStatus } from './status-message';
 import { monthlyReport, weeklyReport } from './stats';
 
@@ -12,8 +22,6 @@ const FIRST_PAUSE_REMINDER = 1 * HOUR;
 const NEXT_PAUSE_REMINDER = 3 * HOUR;
 /** О котрій (за місцевим часом) надсилати звіти */
 const REPORT_HOUR = 10;
-/** За скільки попереджати про відключення за графіком */
-const WARN_BEFORE = 30 * 60_000;
 /** З котрої години надсилати графік на завтра (ДТЕК публікує його ввечері) */
 const TOMORROW_HOUR = 22;
 
@@ -55,10 +63,22 @@ export async function runCron(ctx: Ctx, opts: { full?: boolean } = {}): Promise<
     const res = await fetchGroup(ctx, fresh.schedule_group);
     group = res.ok ? res.group : null;
   }
+  await rememberNextOutage(ctx, fresh, group);
   await refreshWarning(ctx, fresh, group);
   await warnUpcomingOutage(ctx, fresh, group);
   await sendTomorrowSchedule(ctx, fresh);
   await updatePinnedStatus(ctx, group);
+}
+
+/**
+ * Найближчий початок відключення за графіком — для відповіді на ping (плата вмикає попередження на лампі).
+ * Аварійні — без графіка, тож нічого. SvitloPulse не відповів — лишаємо, що знали.
+ */
+async function rememberNextOutage(ctx: Ctx, s: State, g: GroupInfo | null): Promise<void> {
+  if (s.schedule_group && !g) return;
+  const now = ctx.now();
+  const next = g && !isEmergency(g) ? (offIntervals(g).find((i) => i.start > now)?.start ?? null) : null;
+  if (next !== s.next_outage_start) await updateState(ctx.db, { next_outage_start: next });
 }
 
 /** «⏰ О 21:30 відключення за графіком» — один раз на кожен інтервал, лише коли світло є */

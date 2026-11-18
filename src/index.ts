@@ -1,6 +1,6 @@
 import { handleUpdate, setupBot } from './bot';
 import { runCron } from './cron';
-import { handlePing, parsePing } from './device';
+import { handlePing, parsePing, upcomingOutage } from './device';
 import type { Ctx, Env } from './env';
 import { createTelegram, type TgUpdate } from './telegram';
 
@@ -62,8 +62,14 @@ export async function route(req: Request, ctx: Ctx): Promise<Response> {
     const ping = parsePing(body);
     if ('error' in ping) return json(ping, 400);
     const result = await handlePing(ctx, ping);
-    // Інтервал ping'ів задає сервер — плата бере його з відповіді, без перепрошивки
-    return json({ ok: true, result, interval_ms: Number(env.PING_INTERVAL_SEC || 10) * 1000 });
+    // Інтервал ping'ів задає сервер — плата бере його з відповіді, без перепрошивки.
+    // Скоро відключення за графіком — підказка для лампи (outage_at, outage_in_min).
+    return json({
+      ok: true,
+      result,
+      interval_ms: Number(env.PING_INTERVAL_SEC || 10) * 1000,
+      ...(await upcomingOutage(ctx)),
+    });
   }
 
   if (req.method === 'POST' && url.pathname === '/admin/setup') {

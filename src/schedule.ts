@@ -6,6 +6,8 @@ const API = 'https://svitlopulse.andrewboyko.name/api/v1';
 const TIMEOUT_MS = 4000;
 /** Світло могло зникнути трохи раніше за початок інтервалу в графіку */
 const EARLY_TOLERANCE = 15 * 60_000;
+/** За скільки попереджати про відключення за графіком (у канал і лампою через плату) */
+export const WARN_BEFORE = 30 * 60_000;
 
 export interface Interval {
   start: string;

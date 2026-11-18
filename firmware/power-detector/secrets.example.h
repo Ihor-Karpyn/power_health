@@ -9,3 +9,6 @@
 #define DEVICE_KEY "..."
 // Пароль для прошивки по Wi-Fi (ArduinoOTA); flash.sh бере його звідси
 #define OTA_PASSWORD "..."
+// Необов'язково: лампа WLED у тій самій мережі — плата подає на ній сигнали (див. lamp.h).
+// Ім'я mDNS (*.local) або IP. Не задано — без лампи.
+// #define LAMP_HOST "wled.local"

@@ -14,6 +14,8 @@
 // Прошивка по Wi-Fi (ArduinoOTA) з Mac у тій самій мережі: ./flash.sh (див. там). Нова прошивка вважається
 // робочою лише після першої успішної відповіді сервера; якщо за OTA_VERIFY_MS цього не сталося або вона
 // впала/зависла раніше — завантажувач повертає попередню. Тож невдала прошивка не вимагає кабелю.
+//
+// Якщо в secrets.h задано LAMP_HOST, плата ще й подає сигнали на лампу WLED (див. lamp.h).
 
 #include <ArduinoOTA.h>
 #include <HTTPClient.h>
@@ -27,8 +29,11 @@
 
 #include "root_ca.h"
 #include "secrets.h"
+#ifdef LAMP_HOST
+#include "lamp.h"
+#endif
 
-#define FW_VERSION "1.1.1"
+#define FW_VERSION "1.2.0"
 #define HOSTNAME "power-detector"  // у мережі: power-detector.local
 
 // Сервер може змінити інтервал у відповіді ({"interval_ms": ...}) — без перепрошивки
@@ -107,7 +112,8 @@ static long jsonNumber(const String &body, const char *key) {
   return body.substring(at + needle.length()).toInt();
 }
 
-static void ping() {
+/** Ping на сервер: HTTP-код (≤ 0 — помилка мережі), тіло відповіді — у reply */
+static int ping(String &reply) {
   seq++;
   char body[200];
   snprintf(body, sizeof(body),
@@ -122,12 +128,12 @@ static void ping() {
   if (!http.begin(tls, SERVER_URL "/device/ping")) {
     Serial.println("ping: bad SERVER_URL");
     flash(LED_LEVEL, 0, 0);
-    return;
+    return -1;
   }
   http.addHeader("Content-Type", "application/json");
   http.addHeader("X-Device-Key", DEVICE_KEY);
   int code = http.POST((uint8_t *)body, strlen(body));
-  String reply = code > 0 ? http.getString() : String();
+  reply = code > 0 ? http.getString() : String();
   http.end();
   // Будь-яка HTTP-відповідь означає, що Wi-Fi, TLS і сервер досяжні — прошивка робоча
   if (code > 0) confirmFirmware();
@@ -142,6 +148,7 @@ static void ping() {
                   code < 0 ? HTTPClient::errorToString(code).c_str() : "", reply.c_str());
     flash(LED_LEVEL, 0, 0);
   }
+  return code;
 }
 
 static void startOta() {
@@ -198,6 +205,11 @@ void setup() {
   WiFi.persistent(false);
   WiFi.setAutoReconnect(true);
   startWifi();
+#ifdef LAMP_HOST
+  // Плата живиться від розетки: ввімкнулась «з нуля» — отже, з'явилось світло
+  esp_reset_reason_t why = esp_reset_reason();
+  lamp::begin(why == ESP_RST_POWERON || why == ESP_RST_BROWNOUT);
+#endif
 }
 
 void loop() {
@@ -220,14 +232,21 @@ void loop() {
     return;
   }
 
-  if (!otaStarted) startOta();
+  if (!otaStarted) startOta();  // заодно запускає mDNS — ним шукаємо лампу (wled.local)
   ArduinoOTA.handle();
+#ifdef LAMP_HOST
+  lamp::tick();
+#endif
 
   // Перший ping — одразу після підключення: сервер дізнається про світло якнайшвидше
   if (!pinged || millis() - lastPingAt >= pingEveryMs) {
     pinged = true;
     lastPingAt = millis();
-    ping();
+    String reply;
+    int code = ping(reply);
+#ifdef LAMP_HOST
+    lamp::afterPing(code, reply);
+#endif
   }
   delay(50);
 }
