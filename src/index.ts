@@ -1,6 +1,6 @@
 import { handleUpdate, setupBot } from './bot';
 import { runCron } from './cron';
-import { handleReport, parseReport, type ReportKind } from './device';
+import { handlePing, parsePing } from './device';
 import type { Ctx, Env } from './env';
 import { createTelegram, type TgUpdate } from './telegram';
 
@@ -14,11 +14,6 @@ export function makeCtx(env: Env, exec?: { waitUntil(p: Promise<unknown>): void 
     defer: exec ? (p) => exec.waitUntil(p) : undefined,
   };
 }
-
-const DEVICE_ROUTES: Record<string, ReportKind> = {
-  '/device/event': 'event',
-  '/device/heartbeat': 'heartbeat',
-};
 
 /** Порівняння секретів без витоку через час виконання */
 export function safeEqual(a: string | null | undefined, b: string | null | undefined): boolean {
@@ -54,8 +49,7 @@ export async function route(req: Request, ctx: Ctx): Promise<Response> {
     return new Response('ok');
   }
 
-  const kind = DEVICE_ROUTES[url.pathname];
-  if (req.method === 'POST' && kind) {
+  if (req.method === 'POST' && url.pathname === '/device/ping') {
     if (!safeEqual(req.headers.get('x-device-key'), env.DEVICE_SECRET)) {
       return json({ error: 'forbidden' }, 403);
     }
@@ -65,10 +59,11 @@ export async function route(req: Request, ctx: Ctx): Promise<Response> {
     } catch {
       return json({ error: 'invalid JSON' }, 400);
     }
-    const report = parseReport(body, ctx.now());
-    if ('error' in report) return json(report, 400);
-    const result = await handleReport(ctx, report, kind, body as Record<string, unknown>);
-    return json({ ok: true, result, charging: report.charging, ts: new Date(report.ts).toISOString() });
+    const ping = parsePing(body);
+    if ('error' in ping) return json(ping, 400);
+    const result = await handlePing(ctx, ping);
+    // Інтервал ping'ів задає сервер — плата бере його з відповіді, без перепрошивки
+    return json({ ok: true, result, interval_ms: Number(env.PING_INTERVAL_SEC || 10) * 1000 });
   }
 
   if (req.method === 'POST' && url.pathname === '/admin/setup') {
@@ -83,7 +78,8 @@ export async function route(req: Request, ctx: Ctx): Promise<Response> {
 
 export default {
   fetch: (req, env, exec) => route(req, makeCtx(env, exec)),
-  async scheduled(_event, env) {
-    await runCron(makeCtx(env));
+  async scheduled(event, env) {
+    // Щохвилини — лише тиша від плати; повний прогін (ДТЕК, графік, звіти, статус) — раз на 5 хв
+    await runCron(makeCtx(env), { full: new Date(event.scheduledTime).getUTCMinutes() % 5 === 0 });
   },
 } satisfies ExportedHandler<Env>;

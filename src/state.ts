@@ -6,10 +6,9 @@ export interface State {
   mode_since_approx: number;
   paused_by: string | null;
   pause_reminded_at: number | null;
-  phone_charging: number | null;
-  phone_ts: number | null;
-  battery: number | null;
+  /** Коли сервер востаннє отримав ping від плати (ms) */
   last_seen: number | null;
+  /** 1 = тишу вже помітили (cron), скидає наступний ping */
   detector_offline: number;
   channel_id: number | null;
   channel_title: string | null;
@@ -39,6 +38,12 @@ export interface State {
   test_reminded_at: number | null;
   /** Лінії будинку з записів ДТЕК, JSON-масив, напр. ["20.1","23.1"] */
   house_lines: string | null;
+  /** Поточне завантаження плати ESP32: id, момент увімкнення (ms), причина перезапуску */
+  device_boot_id: string | null;
+  device_boot_ts: number | null;
+  device_reset: string | null;
+  device_rssi: number | null;
+  device_fw: string | null;
 }
 
 export async function getState(db: D1Database): Promise<State> {

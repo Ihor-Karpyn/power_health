@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { handleUpdate } from '../src/bot';
 import { runCron } from '../src/cron';
-import { handleReport, parseReport, type ReportKind } from '../src/device';
+import { checkSilence, handlePing, parsePing, type Ping } from '../src/device';
 import { formatDuration, formatEndTime, startOfDay } from '../src/format';
 import { route } from '../src/index';
 import { getState } from '../src/state';
@@ -31,9 +31,55 @@ async function activateChannel() {
   ctx.clear();
 }
 
-/** Телефон повідомляє стан, зафіксований зараз */
-const report = (charging: boolean, kind: ReportKind = 'event', ts = ctx.now()) =>
-  handleReport(ctx, { charging, ts, battery: 80 }, kind);
+/**
+ * Модель плати: вона живиться від розетки, тож є світло — вона ввімкнена (board), немає — вимкнена (null).
+ * Ввімкнена плата шле ping; uptime рахується від моменту її ввімкнення.
+ */
+let board: { id: string; bootAt: number; reset: string } | null = null;
+let boots = 0;
+beforeEach(() => {
+  board = null;
+});
+
+/** Ping від ввімкненої плати зараз */
+const ping = (extra: Partial<Ping> = {}) =>
+  handlePing(ctx, {
+    bootId: board!.id,
+    uptimeMs: ctx.now() - board!.bootAt,
+    reset: board!.reset,
+    rssi: -61,
+    fw: '1.1.1',
+    ...extra,
+  });
+
+/** Світло з'явилось зараз: плата ввімкнулась (bootAt = зараз) і шле перший ping через `pingAfter` */
+async function lightOn(opts: { pingAfter?: number; reset?: string } = {}) {
+  board = { id: `boot-${++boots}`, bootAt: ctx.now(), reset: opts.reset ?? 'poweron' };
+  ctx.advance(opts.pingAfter ?? 0);
+  return ping();
+}
+
+/**
+ * Світло зникло зараз: останній ping — зараз, далі тиша, і cron її помічає. Щоб не зсувати годинник на
+ * SILENCE_OFF_SEC (зсунулися б «ще ~N хв» у текстах), на мить ставимо від'ємний поріг: тиша «вже минула».
+ */
+async function lightOff() {
+  if (board) await ping();
+  board = null;
+  const silence = ctx.env.SILENCE_OFF_SEC;
+  ctx.env.SILENCE_OFF_SEC = '-1';
+  try {
+    return await checkSilence(ctx);
+  } finally {
+    ctx.env.SILENCE_OFF_SEC = silence;
+  }
+}
+
+/** Cron зараз; ввімкнена плата щойно надіслала ping, як і в житті (кожні 10 с) */
+async function cron() {
+  if (board) await ping();
+  await runCron(ctx);
+}
 
 /** Повідомлення від власника в особистий чат з ботом */
 const command = (text: string, from = OWNER) => handleUpdate(ctx, privateMessage(from, text));
@@ -41,7 +87,7 @@ const command = (text: string, from = OWNER) => handleUpdate(ctx, privateMessage
 /** Запускає трекінг: світло є, лічильник з T0 */
 async function startTracking() {
   await activateChannel();
-  await report(true, 'heartbeat');
+  await lightOn();
   ctx.clear();
 }
 
@@ -71,124 +117,161 @@ describe('formatting', () => {
   });
 });
 
-describe('parseReport', () => {
-  const now = T0;
-  it('accepts seconds, milliseconds and string booleans', () => {
-    expect(parseReport({ charging: 'true', ts: String(now / 1000 - 60) }, now)).toEqual({
-      charging: true,
-      ts: now - 60_000,
-      battery: null,
-      changedAt: null,
+describe('parsePing', () => {
+  it('reads the ESP32 ping, tolerating strings and missing extras', () => {
+    expect(parsePing({ boot_id: '1a2b3c4d', uptime_ms: 12345, seq: 3, reset: 'poweron', rssi: -61, fw: '1.1.1' })).toEqual({
+      bootId: '1a2b3c4d',
+      uptimeMs: 12345,
+      reset: 'poweron',
+      rssi: -61,
+      fw: '1.1.1',
     });
-    expect(parseReport({ charging: false, ts: now - 1000, battery: '57' }, now)).toEqual({
-      charging: false,
-      ts: now - 1000,
-      battery: 57,
-      changedAt: null,
-    });
+    expect(parsePing({ boot_id: 'x', uptime_ms: '500' })).toEqual({ bootId: 'x', uptimeMs: 500, reset: null, rssi: null, fw: null });
   });
 
-  it('falls back to server time for a missing, unresolved or future ts', () => {
-    expect(parseReport({ charging: 1, ts: '{system_time}' }, now)).toMatchObject({ ts: now });
-    expect(parseReport({ charging: 1 }, now)).toMatchObject({ ts: now });
-    expect(parseReport({ charging: 1, ts: now + HOUR }, now)).toMatchObject({ ts: now });
-  });
-
-  it('reads changed_at and drops invalid or later-than-ts values', () => {
-    expect(parseReport({ charging: true, ts: now / 1000, changed_at: now / 1000 - 300 }, now)).toMatchObject({ changedAt: now - 300_000 });
-    expect(parseReport({ charging: true, ts: now / 1000, changed_at: '{v=power_ts}' }, now)).toMatchObject({ changedAt: null });
-    expect(parseReport({ charging: true, ts: now / 1000, changed_at: now / 1000 + 60 }, now)).toMatchObject({ changedAt: null });
-  });
-
-  it('rejects an unknown charging value', () => {
-    expect(parseReport({ charging: 'maybe' }, now)).toHaveProperty('error');
-    expect(parseReport(null, now)).toHaveProperty('error');
+  it('rejects a ping without boot_id or with a bad uptime', () => {
+    expect(parsePing(null)).toHaveProperty('error');
+    expect(parsePing({ uptime_ms: 1 })).toHaveProperty('error');
+    expect(parsePing({ boot_id: 'x' })).toHaveProperty('error');
+    expect(parsePing({ boot_id: 'x', uptime_ms: -1 })).toHaveProperty('error');
+    expect(parsePing({ boot_id: 'x', uptime_ms: 'abc' })).toHaveProperty('error');
   });
 });
 
-describe('power events', () => {
-  it('starts tracking silently', async () => {
+describe('power events (ESP32: ping = light, silence = no light)', () => {
+  it('starts tracking silently, from the board boot time, marked approximate', async () => {
     await activateChannel();
-    expect(await report(true, 'heartbeat')).toBe('initialized');
+    expect(await lightOn({ pingAfter: 5000 })).toBe('initialized');
     expect(ctx.sent()).toEqual([]);
     expect(ctx.dm()).toEqual([]);
-    expect((await getState(ctx.db)).mode).toBe('on');
+    expect(await getState(ctx.db)).toMatchObject({ mode: 'on', mode_since: T0, mode_since_approx: 1 });
   });
 
-  it('reports outages with exact time and duration', async () => {
+  it('reports the outage at the last ping and the return at the board boot time', async () => {
     await startTracking();
     ctx.advance(2 * HOUR);
-    expect(await report(false)).toBe('changed');
+    expect(await lightOff()).toBe('changed');
     expect(ctx.sent()).toEqual(['🔴 Світло зникло о 12:00\nСвітло було: ≈ 2 год']);
 
     ctx.clear();
     ctx.advance(3 * HOUR + 15 * MIN);
-    await report(true);
+    // Wi-Fi піднявся лише за 2 хв, але плата ввімкнулась (і світло з'явилось) о 15:15
+    expect(await lightOn({ pingAfter: 2 * MIN })).toBe('changed');
     expect(ctx.sent()).toEqual(["🟢 Світло з'явилось о 15:15\nСвітла не було: 3 год 15 хв"]);
+    expect((await getState(ctx.db)).mode_since).toBe(T0 + 5 * HOUR + 15 * MIN);
   });
 
-  it('uses the phone timestamp, so a delayed event still gets the right duration', async () => {
+  it('waits SILENCE_OFF_SEC of silence before calling it an outage', async () => {
     await startTracking();
     ctx.advance(HOUR);
-    await report(false);
-    ctx.clear();
-    const backAt = ctx.now() + 2 * HOUR;
-    ctx.advance(2 * HOUR + 10 * MIN); // запит дійшов на 10 хв пізніше
-    await report(true, 'event', backAt);
-    expect(ctx.sent()[0]).toContain('Світла не було: 2 год');
+    await ping(); // 11:00:00 — останній ping
+    board = null;
+    ctx.advance(30_000);
+    expect(await checkSilence(ctx)).toBeNull();
+    ctx.advance(15_000);
+    expect(await checkSilence(ctx)).toBe('changed');
+    expect(ctx.sent()).toEqual(['🔴 Світло зникло о 11:00\nСвітло було: ≈ 1 год']);
+    expect((await getState(ctx.db)).mode_since).toBe(T0 + HOUR);
+    expect(await checkSilence(ctx)).toBeNull(); // тишу помічаємо один раз
   });
 
-  it('ignores retries of the same event and out-of-order reports', async () => {
+  it('cron notices the silence every minute, without the heavy jobs', async () => {
     await startTracking();
-    ctx.advance(HOUR);
-    const offAt = ctx.now();
-    await report(false, 'event', offAt);
-    ctx.clear();
-    expect(await report(false, 'event', offAt)).toBe('stale');
-    expect(await report(true, 'heartbeat', offAt - MIN)).toBe('stale');
+    board = null;
+    ctx.advance(MIN);
+    ctx.fetched.length = 0;
+    await runCron(ctx, { full: false });
+    expect(ctx.sent()).toEqual(['🔴 Світло зникло о 10:00\nСвітло було: ≈ менше хвилини']);
+  });
+
+  it('stays quiet on regular pings', async () => {
+    await startTracking();
+    ctx.advance(15 * MIN);
+    expect(await ping()).toBe('unchanged');
     expect(ctx.sent()).toEqual([]);
-    expect((await getState(ctx.db)).mode).toBe('off');
   });
 
-  it('recovers a lost event from the heartbeat and marks it as approximate', async () => {
+  describe('internet outage, not a power outage', () => {
+    it('the same board comes back: the outage is erased, nothing is sent, history is whole', async () => {
+      await startTracking();
+      ctx.advance(HOUR);
+      const keep = board;
+      await lightOff(); // 11:00 — плата замовкла, бо зник інтернет
+      const offMessageId = (await getState(ctx.db)).off_message_id;
+      ctx.clear();
+      board = keep;
+      ctx.advance(20 * MIN);
+      expect(await ping()).toBe('restored');
+      expect(ctx.calls.find((c) => c.method === 'deleteMessage')?.params).toEqual({ chat_id: CHANNEL.id, message_id: offMessageId });
+      expect(ctx.sent()).toEqual([]);
+      expect(await getState(ctx.db)).toMatchObject({ mode: 'on', mode_since: T0, off_message_id: null });
+      const { results } = await ctx.db.prepare('SELECT kind, end_ts FROM periods').all();
+      expect(results).toEqual([{ kind: 'on', end_ts: null }]);
+    });
+
+    it('a board that restarted by itself (watchdog, OTA) also means the light was on', async () => {
+      await startTracking();
+      ctx.advance(HOUR);
+      await lightOff();
+      ctx.advance(10 * MIN);
+      expect(await lightOn({ reset: 'watchdog' })).toBe('restored');
+      expect((await getState(ctx.db)).mode).toBe('on');
+    });
+
+    it('says so when the outage message cannot be deleted', async () => {
+      await startTracking();
+      ctx.advance(HOUR);
+      const keep = board;
+      await lightOff();
+      ctx.clear();
+      ctx.failing.add('deleteMessage');
+      board = keep;
+      ctx.advance(20 * MIN);
+      expect(await ping()).toBe('changed');
+      expect(ctx.sent()).toEqual(["🟢 Світло з'явилось о 11:20\nСвітла не було: 20 хв\nℹ️ Схоже, пропадав інтернет, а не світло"]);
+    });
+  });
+
+  it('records an outage that the cron missed when the board comes back rebooted', async () => {
     await startTracking();
-    ctx.advance(15 * MIN);
-    await report(true, 'heartbeat');
-    ctx.advance(15 * MIN);
-    // подія «зарядку відключено» загубилась, heartbeat каже: не заряджається
-    expect(await report(false, 'heartbeat')).toBe('changed');
+    ctx.advance(HOUR);
+    await ping(); // 11:00
+    ctx.advance(20 * MIN); // cron не спрацював, о 11:20 плата ввімкнулась заново
+    expect(await lightOn()).toBe('changed');
     expect(ctx.sent()).toEqual([
-      '🔴 Світло зникло о 10:30\nСвітло було: ≈ 30 хв\nℹ️ Подія з телефона не дійшла — це час, коли телефон про неї повідомив',
+      '🔴 Світло зникло о 11:00\nСвітло було: ≈ 1 год',
+      "🟢 Світло з'явилось о 11:20\nСвітла не було: 20 хв",
     ]);
   });
 
-  it('uses changed_at from the heartbeat when the event itself was lost', async () => {
+  it('ignores a reboot shorter than the blip limit while the light is on', async () => {
     await startTracking();
     ctx.advance(HOUR);
-    await report(false); // 11:00 світло зникло, подія дійшла
-    ctx.clear();
-    // 13:30 світло з'явилось, але інтернету не було — подія не дійшла; мережа повернулась о 13:37
-    const powerBack = ctx.now() + 2.5 * HOUR;
-    ctx.setNow(powerBack + 7 * MIN);
-    expect(await handleReport(ctx, { charging: true, ts: ctx.now(), battery: 70, changedAt: powerBack }, 'heartbeat')).toBe('changed');
-    expect(ctx.sent()).toEqual(["🟢 Світло з'явилось о 13:30\nСвітла не було: 2 год 30 хв"]);
-  });
-
-  it('ignores changed_at that is not newer than what the server knows', async () => {
-    await startTracking();
-    ctx.advance(15 * MIN);
-    await report(true, 'heartbeat'); // phone_ts = 10:15
-    ctx.advance(15 * MIN);
-    // подія «відключено» загубилась; changed_at вказує на старіший момент — не віримо, оцінюємо як раніше
-    await handleReport(ctx, { charging: false, ts: ctx.now(), battery: 70, changedAt: T0 + 5 * MIN }, 'heartbeat');
-    expect(ctx.sent()[0]).toMatch(/^🔴 Світло зникло о 10:30\n/);
-  });
-
-  it('stays quiet when a heartbeat confirms the current state', async () => {
-    await startTracking();
-    ctx.advance(15 * MIN);
-    expect(await report(true, 'heartbeat')).toBe('unchanged');
+    await ping();
+    ctx.advance(30_000);
+    expect(await lightOn()).toBe('unchanged');
     expect(ctx.sent()).toEqual([]);
+  });
+
+  it('takes over the old phone state ("on") quietly: the last phone heartbeat is not an outage', async () => {
+    await activateChannel();
+    await ctx.db.batch([
+      ctx.db.prepare("INSERT INTO periods (kind, start_ts) VALUES ('on', ?)").bind(T0 - 24 * HOUR),
+      ctx.db.prepare("UPDATE state SET mode = 'on', mode_since = ?, last_seen = ? WHERE id = 1").bind(T0 - 24 * HOUR, T0 - HOUR),
+    ]);
+    expect(await lightOn({ pingAfter: 30_000 })).toBe('unchanged');
+    expect(ctx.sent()).toEqual([]);
+    expect((await getState(ctx.db)).mode_since).toBe(T0 - 24 * HOUR);
+  });
+
+  it('turns the light on from the old phone state ("off") once the board boots', async () => {
+    await activateChannel();
+    await ctx.db.batch([
+      ctx.db.prepare("INSERT INTO periods (kind, start_ts) VALUES ('off', ?)").bind(T0 - HOUR),
+      ctx.db.prepare("UPDATE state SET mode = 'off', mode_since = ?, last_seen = ? WHERE id = 1").bind(T0 - HOUR, T0 - 5 * MIN),
+    ]);
+    expect(await lightOn({ pingAfter: 30_000 })).toBe('changed');
+    expect(ctx.sent()).toEqual(["🟢 Світло з'явилось о 10:00\nСвітла не було: 1 год"]);
   });
 });
 
@@ -200,10 +283,10 @@ describe('short blips', () => {
   async function outage(minutes: number) {
     await startTracking();
     ctx.advance(HOUR);
-    await report(false);
+    await lightOff();
     const offCallIndex = ctx.calls.indexOf(lastChannelMessageId());
     ctx.advance(minutes * MIN);
-    const result = await report(true);
+    const result = await lightOn();
     return { result, offMessageId: 1000 + offCallIndex + 1 };
   }
 
@@ -222,7 +305,7 @@ describe('short blips', () => {
     // Наступне справжнє відключення рахує «світло було» від початку, без блимання
     ctx.clear();
     ctx.advance(2 * HOUR);
-    await report(false);
+    await lightOff();
     expect(ctx.sent()).toEqual(['🔴 Світло зникло о 13:04\nСвітло було: ≈ 3 год 4 хв']);
 
     ctx.clear();
@@ -250,14 +333,14 @@ describe('short blips', () => {
     async function briefLight(minutes: number) {
       await startTracking();
       ctx.advance(HOUR);
-      await report(false); // 11:00
+      await lightOff(); // 11:00
       const offMessageId = (await getState(ctx.db)).off_message_id;
       ctx.advance(4 * HOUR);
-      await report(true); // 15:00
+      await lightOn(); // 15:00
       const onMessageId = (await getState(ctx.db)).on_message_id;
       ctx.clear();
       ctx.advance(minutes * MIN);
-      const result = await report(false);
+      const result = await lightOff();
       return { result, offMessageId, onMessageId };
     }
 
@@ -278,7 +361,7 @@ describe('short blips', () => {
 
       // і коли світло справді повернеться — тривалість від 11:00
       ctx.clear();
-      await report(true);
+      await lightOn();
       expect(ctx.sent()[0]).toBe("🟢 Світло з'явилось о 16:03\nСвітла не було: 5 год 3 хв");
     });
 
@@ -298,120 +381,22 @@ describe('short blips', () => {
 
   it('keeps a short outage when there was no "light on" period before it', async () => {
     await activateChannel();
-    await report(false, 'heartbeat'); // детектор підключили, коли світла не було
-    ctx.advance(2 * MIN);
-    expect(await report(true)).toBe('changed');
-    expect(ctx.sent().at(-1)).toMatch(/^🟢 Світло з'явилось о 10:02/);
-  });
-});
-
-describe('macro scenarios: blips + changed_at', () => {
-  /** Подія «Подія живлення»: ts = момент зміни (= powerTime) */
-  const event = (charging: boolean, at: number) => handleReport(ctx, { charging, ts: at, battery: 80 }, 'event');
-  /** Heartbeat: ts = момент відправки, changed_at = powerTime */
-  const heartbeat = (charging: boolean, at: number, powerTime: number | null) =>
-    handleReport(ctx, { charging, ts: at, battery: 80, changedAt: powerTime }, 'heartbeat');
-  const at = (hh: number, mm: number, ss = 0) => Date.UTC(2026, 10, 5, hh - 2, mm, ss); // Київ (UTC+2)
-
-  beforeEach(async () => {
-    await activateChannel();
-    ctx.setNow(at(8, 0));
-    await heartbeat(true, at(8, 0), null); // світло є з 08:00
-    ctx.setNow(at(9, 0));
-    await event(false, at(9, 0)); // відключення з 09:00, подія дійшла
-    ctx.clear();
-  });
-
-  it('short light during an outage, "off" event lost: heartbeat changed_at turns it into an erased blip', async () => {
-    ctx.setNow(at(13, 30));
-    await event(true, at(13, 30)); // «з'явилось» дійшло
-    ctx.clear();
-    // о 13:32 знову зникло, подія не дійшла; heartbeat о 13:45 приносить changed_at = 13:32
-    ctx.setNow(at(13, 45));
-    expect(await heartbeat(false, at(13, 45), at(13, 32))).toBe('blip');
-    expect(ctx.calls.some((c) => c.method === 'deleteMessage')).toBe(true); // «з'явилось» видалено
-    expect(ctx.sent()).toEqual([]);
-    expect(await getState(ctx.db)).toMatchObject({ mode: 'off', mode_since: at(9, 0) });
-  });
-
-  it('flip while offline (both events lost): nothing is sent, the outage just continues', async () => {
-    // 13:30 з'явилось, 13:32 зникло — обидві події не дійшли; мережа о 13:40
-    ctx.setNow(at(13, 40));
-    expect(await heartbeat(false, at(13, 40), at(13, 32))).toBe('unchanged');
-    expect(ctx.sent()).toEqual([]);
-  });
-
-  it('heartbeat (network back) races ahead of the power event: one exact message, the event is a no-op', async () => {
-    ctx.setNow(at(13, 30, 5));
-    await heartbeat(true, at(13, 30, 5), at(13, 30)); // прийшов першим
-    expect(await event(true, at(13, 30))).toBe('stale'); // запізніла подія — ігнор
-    expect(ctx.sent()).toEqual(["🟢 Світло з'явилось о 13:30\nСвітла не було: 4 год 30 хв"]);
-  });
-
-  it('changed_at of a change the server already knows (event delivered) is ignored', async () => {
-    ctx.setNow(at(10, 0));
-    // heartbeat через годину: стан той самий, changed_at = 09:00 — ні повідомлень, ні змін
-    expect(await heartbeat(false, at(10, 0), at(9, 0))).toBe('unchanged');
-    expect(ctx.sent()).toEqual([]);
-  });
-
-  it('known limitation: two lost changes + boot on the charger give the time of the last lost change', async () => {
-    // 09:30 heartbeat дійшов. 13:30 з'явилось і 13:35 знову зникло — обидві події загубились (немає мережі);
-    // телефон розрядився і ввімкнувся о 16:00 вже на зарядці: «підключено» не спрацювало, powerTime = 13:35
-    ctx.setNow(at(9, 30));
-    await heartbeat(false, at(9, 30), at(9, 0));
-    ctx.clear();
-    ctx.setNow(at(16, 0));
-    await heartbeat(true, at(16, 0), at(13, 35));
-    expect(ctx.sent()[0]).toMatch(/^🟢 Світло з'явилось о 13:35/); // насправді — близько 16:00
-  });
-});
-
-describe('detector watchdog (cron)', () => {
-  it('marks the detector offline after 45 min of silence without sending messages', async () => {
-    await startTracking();
-    ctx.advance(40 * MIN);
-    await runCron(ctx);
-    expect(ctx.sent()).toEqual([]);
-
-    ctx.advance(10 * MIN);
-    await runCron(ctx);
-    ctx.advance(5 * MIN);
-    await runCron(ctx);
-    // ні в канал, ні власнику — стан видно лише в закріпленому повідомленні
-    expect(ctx.sent()).toEqual([]);
-    expect(ctx.dm()).toEqual([]);
-    expect((await getState(ctx.db)).detector_offline).toBe(1);
-
-    ctx.clear();
-    await report(true, 'heartbeat');
-    expect(ctx.sent()).toEqual([]);
-    expect(ctx.dm()).toEqual([]);
-    expect((await getState(ctx.db)).detector_offline).toBe(0);
-  });
-
-  it('a phone that died during an outage reports power back at the time it reappeared', async () => {
-    await startTracking();
-    ctx.advance(HOUR);
-    await report(false);
-    ctx.advance(10 * HOUR); // телефон розрядився
-    await runCron(ctx);
-    ctx.clear();
-    ctx.advance(2 * HOUR);
-    await report(true, 'heartbeat'); // увімкнувся після появи світла
-    expect(ctx.dm()).toEqual([]);
-    // не «приблизно між 11:00 і 23:00», а час, коли детектор повернувся
-    expect(ctx.sent()).toEqual([
-      "🟢 Світло з'явилось о 23:00\nСвітла не було: ≈ 12 год\nℹ️ Детектор був без зв'язку, тож це час, коли він повернувся",
+    // відключення з телефонних часів, «світло є» перед ним в історії немає
+    await ctx.db.batch([
+      ctx.db.prepare("INSERT INTO periods (kind, start_ts) VALUES ('off', ?)").bind(T0),
+      ctx.db.prepare("UPDATE state SET mode = 'off', mode_since = ? WHERE id = 1").bind(T0),
     ]);
+    ctx.advance(2 * MIN);
+    expect(await lightOn()).toBe('changed');
+    expect(ctx.sent().at(-1)).toMatch(/^🟢 Світло з'явилось о 10:02/);
   });
 });
 
 describe('channel activation', () => {
   it('sends nothing anywhere until a channel is activated', async () => {
-    await report(true, 'heartbeat');
+    await lightOn();
     ctx.advance(HOUR);
-    await report(false);
+    await lightOff();
     expect(ctx.sent()).toEqual([]); // у канал — нічого (службове «детектор підключено» — власнику)
     await command('/status');
     expect(ctx.dm().at(-1)).toContain('📢 Канал не активовано');
@@ -438,9 +423,9 @@ describe('channel activation', () => {
     expect(ctx.dm()).toEqual(['✅ Сповіщення тепер ідуть у канал «Світло вдома»']);
 
     ctx.clear();
-    await report(true, 'heartbeat');
+    await lightOn();
     ctx.advance(HOUR);
-    await report(false);
+    await lightOff();
     expect(ctx.sent()[0]).toMatch(/^🔴 Світло зникло/); // сповіщення тепер ідуть у канал
   });
 
@@ -484,7 +469,7 @@ describe('channel activation', () => {
     await handleUpdate(ctx, membership(CHANNEL, OWNER, 'left'));
     expect(ctx.dm()[0]).toMatch(/^⚠️ Мене прибрали з каналу «Світло вдома»/);
     ctx.clear();
-    await report(true, 'heartbeat');
+    await lightOn();
     expect(ctx.sent()).toEqual([]);
   });
 });
@@ -514,19 +499,11 @@ describe('bot access', () => {
 });
 
 describe('test mode (/testStart, /testStop)', () => {
-  const heartbeat = (charging: boolean, changed_at?: unknown, extra: Record<string, unknown> = {}) => {
-    const raw: Record<string, unknown> = { charging, ts: ctx.now() / 1000, battery: 98, ...extra };
-    if (changed_at !== undefined) raw.changed_at = changed_at;
-    const parsed = parseReport(raw, ctx.now());
-    if ('error' in parsed) throw new Error(parsed.error);
-    return handleReport(ctx, parsed, 'heartbeat', raw);
-  };
-
   /** Відключення з 11:00, о 13:00 вмикаємо тест */
   async function outageThenTest() {
     await startTracking();
     ctx.advance(HOUR);
-    await report(false); // 11:00
+    await lightOff(); // 11:00
     ctx.advance(2 * HOUR); // 13:00
     await command('/testStart');
     const before = await getState(ctx.db);
@@ -534,54 +511,80 @@ describe('test mode (/testStart, /testStop)', () => {
     return before;
   }
 
-  it('does not write anything or post to the channel, and logs each request to the owner', async () => {
+  it('does not change the light state or post to the channel; tells the owner only about boots', async () => {
     const before = await outageThenTest();
-    const powerBack = ctx.now() - 5 * MIN; // 12:55
-    expect(await heartbeat(true, powerBack / 1000)).toBe('test');
+    expect(await lightOn({ pingAfter: 5000 })).toBe('test'); // 13:00 плата ввімкнулась
+    ctx.advance(10_000);
+    expect(await ping()).toBe('test'); // звичайний ping — без повідомлень
 
     expect(ctx.sent()).toEqual([]);
     expect(ctx.dm()).toEqual([
-      "🧪 Heartbeat · 13:00:00\nЗарядка: є · 🔋 98%\nts: 13:00:00\nchanged_at: 12:55:00\n→ світло з'явилось о 12:55:00 (точно, з changed_at)",
+      "🧪 Плата ввімкнулась о 13:00:00 (reset: poweron, Wi-Fi -61 dBm, прошивка 1.1.1)\n→ світло з'явилось о 13:00:00, світла не було 2 год",
     ]);
     const after = await getState(ctx.db);
-    expect(after).toMatchObject({ mode: 'off', mode_since: before.mode_since, phone_ts: before.phone_ts, last_seen: before.last_seen });
+    expect(after).toMatchObject({ mode: 'off', mode_since: before.mode_since });
     const { results } = await ctx.db.prepare('SELECT kind FROM periods ORDER BY id').all<{ kind: string }>();
     expect(results.map((p) => p.kind)).toEqual(['on', 'off']); // відключення не розірване
   });
 
-  it('points out a missing, misspelled or broken changed_at', async () => {
-    await outageThenTest();
-    await heartbeat(true, undefined, { charged_at: 1 });
-    await heartbeat(true, '{v=powerTime}');
-    await handleReport(ctx, { charging: false, ts: ctx.now(), battery: 98 }, 'event', { charging: false });
-    const [typo, broken, event] = ctx.dm();
-    expect(typo).toContain('changed_at: немає поля (є «charged_at» — опечатка?)');
-    expect(typo).toContain("→ світло з'явилось о 13:00:00 (приблизно — без придатного changed_at)");
-    expect(broken).toContain('changed_at: не розпізнано або пізніше за ts — «{v=powerTime}»');
-    expect(event).toBe('🧪 Подія живлення · 13:00:00\nЗарядка: немає · 🔋 98%\nts: 13:00:00\n→ без змін (світла немає і так)');
+  it('reports silence once and the return of the same board as an internet outage', async () => {
+    await startTracking();
+    await command('/testStart');
+    ctx.clear();
+    await ping(); // 10:00
+    const keep = board;
+    board = null;
+    ctx.advance(MIN);
+    await runCron(ctx, { full: false });
+    await runCron(ctx, { full: false });
+    expect(ctx.dm()).toEqual(['🧪 Плата мовчить з 10:00:00\n→ світло зникло б о 10:00:00']);
+    expect(ctx.sent()).toEqual([]);
+    expect((await getState(ctx.db)).mode).toBe('on');
+
+    ctx.clear();
+    board = keep;
+    ctx.advance(10 * MIN);
+    await ping();
+    expect(ctx.dm()).toEqual([
+      "🧪 Плата знову на зв'язку після тиші з 10:00:00 (reset: poweron, Wi-Fi -61 dBm, прошивка 1.1.1)\n" +
+        '→ пропадав лише інтернет, світло було — «світло зникло» не записав би',
+    ]);
   });
 
-  it('after /testStop the next heartbeat applies with the exact time from changed_at', async () => {
+  it('after /testStop the next ping applies: light came back at the board boot time', async () => {
     await outageThenTest();
-    const powerBack = ctx.now() - 5 * MIN; // 12:55, світло повернулось під час тесту
+    ctx.advance(-5 * MIN);
+    await lightOn({ pingAfter: 5 * MIN }); // 12:55 світло повернулось під час тесту
     await command('/testStop');
     expect(ctx.dm().at(-1)).toMatch(/^✅ Тестовий режим вимкнено/);
     ctx.clear();
-    expect(await heartbeat(true, powerBack / 1000)).toBe('changed');
+    ctx.advance(10_000);
+    expect(await ping()).toBe('changed');
     expect(ctx.sent()).toEqual(["🟢 Світло з'явилось о 12:55\nСвітла не було: 1 год 55 хв"]);
   });
 
-  it('does not mark the detector offline and reminds the owner about the test mode', async () => {
+  it('after /testStop a board that went silent during the test turns the light off', async () => {
+    await startTracking();
+    await command('/testStart');
+    board = null;
+    ctx.advance(MIN);
+    await runCron(ctx, { full: false }); // тиша під час тесту — лише розбір власнику
+    await command('/testStop');
+    ctx.clear();
+    await runCron(ctx, { full: false });
+    expect(ctx.sent()).toEqual(['🔴 Світло зникло о 10:00\nСвітло було: ≈ менше хвилини']);
+  });
+
+  it('reminds the owner about the test mode', async () => {
     await outageThenTest();
     const reminders: number[] = [];
     for (let m = 5; m <= 8 * 60; m += 5) {
       ctx.setNow(T0 + 3 * HOUR + m * MIN);
       ctx.clear();
-      await runCron(ctx);
+      await cron();
       if (ctx.dm().length) reminders.push(m);
     }
     expect(reminders).toEqual([60, 240, 420]);
-    expect((await getState(ctx.db)).detector_offline).toBe(0);
   });
 });
 
@@ -691,7 +694,7 @@ describe('outage schedule (SvitloPulse)', () => {
   it('does not call the API until a queue is set', async () => {
     await startTracking();
     ctx.advance(HOUR);
-    await report(false);
+    await lightOff();
     expect(ctx.fetched).toEqual([]);
     expect(ctx.sent()[0]).not.toContain('📅');
   });
@@ -700,7 +703,7 @@ describe('outage schedule (SvitloPulse)', () => {
     await startTracking();
     expect(await setQueue()).toBe('✅ Черга dtek-kem:20.1\nЗараз: наступне відключення 11:00–18:30');
     ctx.advance(HOUR + 3 * MIN); // 11:03
-    await report(false);
+    await lightOff();
     expect(ctx.sent()).toEqual(['🔴 Світло зникло о 11:03\nСвітло було: ≈ 1 год 3 хв\n📅 За графіком: до 18:30 (ще ~7 год 27 хв)']);
     expect(ctx.fetched[0]).toBe('https://svitlopulse.andrewboyko.name/api/v1/groups/dtek-kem/20.1');
   });
@@ -709,7 +712,7 @@ describe('outage schedule (SvitloPulse)', () => {
     await startTracking();
     await setQueue();
     ctx.advance(50 * MIN); // 10:50, за графіком з 11:00
-    await report(false);
+    await lightOff();
     expect(ctx.sent()[0]).toContain('📅 За графіком: до 18:30');
   });
 
@@ -717,7 +720,7 @@ describe('outage schedule (SvitloPulse)', () => {
     await startTracking();
     await setQueue();
     ctx.setNow(Date.UTC(2026, 10, 5, 19, 35)); // 21:35 за Києвом
-    await report(false);
+    await lightOff();
     expect(ctx.sent()[0]).toContain('📅 За графіком: до 06.11 02:00 (ще ~4 год 25 хв)');
   });
 
@@ -726,7 +729,7 @@ describe('outage schedule (SvitloPulse)', () => {
     await startTracking();
     await setQueue();
     ctx.advance(HOUR);
-    await report(false);
+    await lightOff();
     expect(ctx.sent()[0]).toContain('⚠️ Аварійне відключення: графік не діє, час відновлення невідомий');
   });
 
@@ -734,7 +737,7 @@ describe('outage schedule (SvitloPulse)', () => {
     await startTracking();
     await setQueue();
     ctx.advance(9 * HOUR); // 19:00 — за графіком світло є
-    await report(false);
+    await lightOff();
     expect(ctx.sent()[0]).toContain('ℹ️ Відключення поза графіком');
   });
 
@@ -743,7 +746,7 @@ describe('outage schedule (SvitloPulse)', () => {
     await setQueue();
     ctx.scheduleDown = true;
     ctx.advance(HOUR);
-    await report(false);
+    await lightOff();
     expect(ctx.sent()).toEqual(['🔴 Світло зникло о 11:00\nСвітло було: ≈ 1 год']);
   });
 
@@ -751,10 +754,10 @@ describe('outage schedule (SvitloPulse)', () => {
     await startTracking();
     await setQueue();
     ctx.advance(HOUR);
-    await report(false);
+    await lightOff();
     ctx.clear();
     ctx.setNow(Date.UTC(2026, 10, 5, 16, 25)); // 18:25
-    await report(true);
+    await lightOn();
     expect(ctx.sent()).toEqual([
       "🟢 Світло з'явилось о 18:25\nСвітла не було: 7 год 25 хв\n📅 Наступне відключення за графіком: 21:30–06.11 02:00",
     ]);
@@ -836,14 +839,14 @@ describe('DTEK address data', () => {
     await setAddress();
     setHouse(house(STABILIZATION, '11:03 05.11.2026', '18:30 05.11.2026'));
     ctx.advance(63 * MIN); // 11:03
-    await report(false);
+    await lightOff();
     expect(ctx.sent()).toEqual([
       `🔴 Світло зникло о 11:03\nСвітло було: ≈ 1 год 3 хв\n⚡️ ДТЕК: ${STABILIZATION}\n🕦 Орієнтовне відновлення: до 18:30`,
     ]);
 
     ctx.clear();
     ctx.setNow(Date.UTC(2026, 10, 5, 16, 10)); // 18:10
-    await report(true);
+    await lightOn();
     expect(ctx.sent()[0]).toBe("🟢 Світло з'явилось о 18:10\nСвітла не було: 7 год 7 хв\n🕦 ДТЕК обіцяв до 18:30");
   });
 
@@ -855,29 +858,29 @@ describe('DTEK address data', () => {
     await startTracking();
     await setAddress(); // черга 20.1 підставилась сама
     ctx.advance(63 * MIN);
-    await report(false); // ДТЕК ще нічого не знає — показуємо графік
+    await lightOff(); // ДТЕК ще нічого не знає — показуємо графік
     expect(ctx.sent()[0]).toContain('📅 За графіком: до 18:30');
 
     ctx.clear();
     ctx.advance(5 * MIN);
-    await runCron(ctx);
+    await cron();
     expect(edits()).toEqual([]); // ДТЕК досі мовчить
 
     setHouse(house(STABILIZATION, '11:03 05.11.2026', '18:30 05.11.2026'));
     ctx.advance(5 * MIN);
-    await runCron(ctx);
+    await cron();
     expect(edits()).toEqual([
       `🔴 Світло зникло о 11:03\nСвітло було: ≈ 1 год 3 хв\n⚡️ ДТЕК: ${STABILIZATION}\n🕦 Орієнтовне відновлення: до 18:30`,
     ]);
 
     ctx.clear();
     ctx.advance(5 * MIN);
-    await runCron(ctx);
+    await cron();
     expect(edits()).toEqual([]); // нічого не змінилось — не редагуємо
 
     setHouse(house('Аварійне відключення', '11:03 05.11.2026', '19:30 05.11.2026'));
     ctx.advance(5 * MIN);
-    await runCron(ctx);
+    await cron();
     expect(edits()[0]).toContain('⚡️ ДТЕК: Аварійне відключення\n🕦 Орієнтовне відновлення: до 19:30 (було 18:30)');
   });
 
@@ -885,27 +888,27 @@ describe('DTEK address data', () => {
     await startTracking();
     await setAddress();
     ctx.advance(63 * MIN); // 11:03, ДТЕК нічого не повідомляє
-    await report(false);
+    await lightOff();
     const note = '⚠️ ДТЕК не бачить відключення за адресою. Можливо, проблема в будинку чи квартирі.';
 
     ctx.clear();
     ctx.advance(10 * MIN);
-    await runCron(ctx);
+    await cron();
     expect(edits()).toEqual([]); // ще в межах запізнення ДТЕК
 
     ctx.advance(5 * MIN);
-    await runCron(ctx);
+    await cron();
     expect(edits()).toEqual([`🔴 Світло зникло о 11:03\nСвітло було: ≈ 1 год 3 хв\n${note}`]);
 
     ctx.clear();
     ctx.advance(5 * MIN);
-    await runCron(ctx);
+    await cron();
     expect(edits()).toEqual([]); // примітку додаємо один раз
 
     // ДТЕК зареєстрував пізніше — примітку замінюють його дані
     setHouse(house(STABILIZATION, '11:03 05.11.2026', '18:30 05.11.2026'));
     ctx.advance(5 * MIN);
-    await runCron(ctx);
+    await cron();
     expect(edits()).toEqual([
       `🔴 Світло зникло о 11:03\nСвітло було: ≈ 1 год 3 хв\n⚡️ ДТЕК: ${STABILIZATION}\n🕦 Орієнтовне відновлення: до 18:30`,
     ]);
@@ -915,11 +918,11 @@ describe('DTEK address data', () => {
     await startTracking();
     await setAddress();
     ctx.advance(HOUR);
-    await report(false);
+    await lightOff();
     ctx.dtekDown = true;
     ctx.clear();
     ctx.advance(30 * MIN);
-    await runCron(ctx);
+    await cron();
     expect(edits()).toEqual([]);
   });
 
@@ -950,7 +953,7 @@ describe('DTEK address data', () => {
 
     it('takes the outage of houses on our line when the house record is empty', async () => {
       ctx.advance(63 * MIN); // 11:03
-      await report(false);
+      await lightOff();
       expect(ctx.sent()[0]).toBe(
         `🔴 Світло зникло о 11:03\nСвітло було: ≈ 1 год 3 хв\n⚡️ ДТЕК (лінія 20.1): ${REPAIR}\n🕦 Орієнтовне відновлення: до 12:50`,
       );
@@ -960,7 +963,7 @@ describe('DTEK address data', () => {
       // ДТЕК записав будинку відключення лінії 23.1, а ми на 20.1 (вимкнена з іншої причини)
       ctx.dtekStreets[STREET]!['70/72'] = { ...house('Стабілізаційне відключення', '11:00 05.11.2026', '15:00 05.11.2026'), sub_type_reason: ['GPV23.1'] };
       ctx.advance(63 * MIN);
-      await report(false);
+      await lightOff();
       expect(ctx.sent()[0]).toContain(`⚡️ ДТЕК (лінія 20.1): ${REPAIR}\n🕦 Орієнтовне відновлення: до 12:50`);
       expect(ctx.sent()[0]).not.toContain('Стабілізаційне');
     });
@@ -968,7 +971,7 @@ describe('DTEK address data', () => {
     it('uses the house record when it is about our line', async () => {
       ctx.dtekStreets[STREET]!['70/72'] = { ...house(STABILIZATION, '11:03 05.11.2026', '18:30 05.11.2026'), sub_type_reason: ['GPV20.1'] };
       ctx.advance(63 * MIN);
-      await report(false);
+      await lightOff();
       expect(ctx.sent()[0]).toContain(`⚡️ ДТЕК: ${STABILIZATION}\n🕦 Орієнтовне відновлення: до 18:30`);
     });
 
@@ -986,11 +989,11 @@ describe('DTEK address data', () => {
       ctx.dtekStreets[STREET]!['34'] = house(); // ДТЕК зареєстрував із запізненням
       ctx.dtekStreets[STREET]!['60'] = house();
       ctx.advance(63 * MIN);
-      await report(false);
+      await lightOff();
       ctx.dtekStreets[STREET]!['34'] = lineHouse('GPV20.1');
       ctx.clear();
       ctx.advance(20 * MIN);
-      await runCron(ctx);
+      await cron();
       expect(edits()).toEqual([
         `🔴 Світло зникло о 11:03\nСвітло було: ≈ 1 год 3 хв\n⚡️ ДТЕК (лінія 20.1): ${REPAIR}\n🕦 Орієнтовне відновлення: до 12:50`,
       ]);
@@ -1002,7 +1005,7 @@ describe('DTEK address data', () => {
     await setAddress();
     setHouse(house(STABILIZATION, '05:00 05.11.2026', '08:00 05.11.2026'));
     ctx.advance(63 * MIN);
-    await report(false);
+    await lightOff();
     expect(ctx.sent()[0]).not.toContain('ДТЕК');
   });
 
@@ -1011,7 +1014,7 @@ describe('DTEK address data', () => {
     await setAddress();
     ctx.dtekDown = true;
     ctx.advance(HOUR);
-    await report(false);
+    await lightOff();
     expect(ctx.sent()).toHaveLength(1);
     expect(ctx.sent()[0]).not.toContain('ДТЕК');
   });
@@ -1035,10 +1038,8 @@ describe('channel extras: warnings, tomorrow schedule, pinned status', () => {
   });
   async function cronAt(utc: number) {
     ctx.setNow(utc);
-    // телефон справний і на зв'язку — інакше cron слушно скаже «детектор не на зв'язку»
-    await ctx.db.prepare('UPDATE state SET last_seen = ? WHERE id = 1').bind(utc).run();
     ctx.clear();
-    await runCron(ctx);
+    await cron(); // плата, якщо світло є, щойно надіслала ping — інакше cron слушно вирішив би, що світло зникло
   }
   const pinnedTexts = () =>
     ctx.calls
@@ -1103,18 +1104,18 @@ describe('channel extras: warnings, tomorrow schedule, pinned status', () => {
     it('notes an unpublished tomorrow in the outage message', async () => {
       ctx.groups[KEY] = { ...ctx.groups[KEY], tomorrow: [] };
       ctx.setNow(at(5, 21, 57));
-      await report(false);
+      await lightOff();
       expect(ctx.sent().at(-1)).toContain('📅 За графіком: до 24:00 (ще ~2 год 3 хв), графік на завтра ще не опублікований');
     });
 
     it('stays quiet when power is already off or during emergency outages', async () => {
       ctx.setNow(at(5, 10, 20));
-      await report(false);
+      await lightOff();
       await cronAt(at(5, 10, 30));
       expect(ctx.sent()).toEqual([]);
 
       ctx.groups[KEY] = { ...ctx.groups[KEY], class: 'emergency', plan_status: 'emergency' };
-      await report(true);
+      await lightOn();
       await cronAt(at(5, 21, 5));
       expect(ctx.sent()).toEqual([]);
     });
@@ -1169,30 +1170,20 @@ describe('channel extras: warnings, tomorrow schedule, pinned status', () => {
       await cronAt(at(5, 10, 5));
       const created = ctx.calls.find((c) => c.method === 'sendMessage' && c.params.disable_notification)!;
       expect(created.params.text).toBe(
-        "🟢 Світло є ≈ 5 хв (з 10:00)\n📅 Наступне відключення: 11:00–18:30\n📱 Детектор на зв'язку · 🔋 80%\n🕐 Оновлено 10:05",
+        '🟢 Світло є ≈ 5 хв (з 10:00)\n📅 Наступне відключення: 11:00–18:30\n🕐 Оновлено 10:05',
       );
       expect(ctx.calls.find((c) => c.method === 'pinChatMessage')?.params).toMatchObject({ chat_id: CHANNEL.id, disable_notification: true });
 
       ctx.clear();
       ctx.setNow(at(5, 11, 3));
-      await report(false);
+      await lightOff();
       expect(pinnedTexts()).toEqual([
-        "🔴 Світла немає менше хвилини (з 11:03)\n📅 За графіком: до 18:30\n📱 Детектор на зв'язку · 🔋 80%\n🕐 Оновлено 11:03",
+        '🔴 Світла немає менше хвилини (з 11:03)\n📅 За графіком: до 18:30\n🕐 Оновлено 11:03',
       ]);
       expect(ctx.calls.filter((c) => c.method === 'sendMessage' && c.params.disable_notification)).toEqual([]); // редагується, не нове
 
       await cronAt(at(5, 11, 3)); // нічого не змінилось — не редагуємо
       expect(pinnedTexts()).toEqual([]);
-    });
-
-    it('shows an offline detector with its last battery level at the bottom', async () => {
-      await updateStateForTest({ detector_offline: 1, last_seen: at(5, 9, 40), battery: 23 });
-      ctx.setNow(at(5, 10, 30));
-      ctx.clear();
-      await runCron(ctx); // без cronAt: він позначив би телефон як «на зв'язку»
-      expect(pinnedTexts().at(-1)).toBe(
-        "🟢 Світло є ≈ 30 хв (з 10:00)\n📅 Наступне відключення: 11:00–18:30\n📱 Детектор не на зв'язку з 09:40 · 🔋 23%\n🕐 Оновлено 10:30",
-      );
     });
 
     it('is recreated when someone deletes it', async () => {
@@ -1227,10 +1218,10 @@ describe('channel extras: warnings, tomorrow schedule, pinned status', () => {
       ctx.dtekStreets = { 'вул. Кониського Олександра': { '70/72': { sub_type: 'Аварійне відключення', start_date: '11:03 05.11.2026', end_date: '19:00 05.11.2026', sub_type_reason: ['GPV20.1'] } } };
       await command('/address вул. Кониського Олександра, 70/72');
       ctx.setNow(at(5, 11, 3));
-      await report(false);
+      await lightOff();
       await cronAt(at(5, 11, 30));
       expect(pinnedTexts().at(-1)).toBe(
-        "🔴 Світла немає 27 хв (з 11:03)\n🕦 ДТЕК: відновлення до 19:00\n📱 Детектор на зв'язку · 🔋 80%\n🕐 Оновлено 11:30",
+        '🔴 Світла немає 27 хв (з 11:03)\n🕦 ДТЕК: відновлення до 19:00\n🕐 Оновлено 11:30',
       );
     });
   });
@@ -1247,7 +1238,7 @@ describe('scheduled reports', () => {
   async function cronAt(utc: number) {
     ctx.clear();
     ctx.setNow(utc);
-    await runCron(ctx);
+    await cron();
     return ctx.sent();
   }
   // Листопад: Київ = UTC+2
@@ -1313,15 +1304,24 @@ describe('HTTP routes', () => {
       ctx,
     );
 
+  const PING = { boot_id: '1a2b3c4d', uptime_ms: 3000, seq: 1, reset: 'poweron', rssi: -61, fw: '1.1.1' };
+
   it('rejects device requests without the key', async () => {
-    const res = await post('/device/event', { charging: true }, { 'x-device-key': 'wrong' });
-    expect(res.status).toBe(403);
+    expect((await post('/device/ping', PING, { 'x-device-key': 'wrong' })).status).toBe(403);
+    expect((await post('/device/ping', PING, {})).status).toBe(403);
   });
 
-  it('accepts device events with the key', async () => {
-    const res = await post('/device/event', { charging: true, ts: T0 / 1000 }, { 'x-device-key': 'device-secret' });
+  it('accepts pings with the key and tells the board how often to ping', async () => {
+    const res = await post('/device/ping', PING, { 'x-device-key': 'device-secret' });
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true, result: 'initialized', charging: true, ts: '2026-11-05T08:00:00.000Z' });
+    expect(await res.json()).toEqual({ ok: true, result: 'initialized', interval_ms: 10_000 });
+    expect(await getState(ctx.db)).toMatchObject({ mode: 'on', mode_since: T0 - 3000, device_boot_id: '1a2b3c4d', device_fw: '1.1.1' });
+    expect((await post('/device/ping', { uptime_ms: 1 }, { 'x-device-key': 'device-secret' })).status).toBe(400);
+  });
+
+  it('no longer has the phone routes', async () => {
+    expect((await post('/device/event', { charging: true }, { 'x-device-key': 'device-secret' })).status).toBe(404);
+    expect((await post('/device/heartbeat', { charging: true }, { 'x-device-key': 'device-secret' })).status).toBe(404);
   });
 
   it('rejects telegram updates without the webhook secret', async () => {

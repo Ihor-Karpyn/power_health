@@ -1,3 +1,4 @@
+import { checkSilence } from './device';
 import { notify, notifyOwner, type Ctx } from './env';
 import { formatDuration, localClock, localDate, zonedMidnight } from './format';
 import { getState, updateState, type State } from './state';
@@ -16,22 +17,16 @@ const WARN_BEFORE = 30 * 60_000;
 /** З котрої години надсилати графік на завтра (ДТЕК публікує його ввечері) */
 const TOMORROW_HOUR = 22;
 
-export async function runCron(ctx: Ctx): Promise<void> {
-  const { db, env } = ctx;
+/**
+ * Cron спрацьовує щохвилини (щоб швидко помітити тишу від плати), а все інше — ДТЕК, графік, звіти,
+ * закріплений статус — лише коли `full` (раз на 5 хв), щоб не смикати зовнішні API і ліміти Cloudflare.
+ */
+export async function runCron(ctx: Ctx, opts: { full?: boolean } = {}): Promise<void> {
+  const { db } = ctx;
   const now = ctx.now();
-  const s = await getState(db);
-  const offlineAfter = Number(env.OFFLINE_AFTER_MIN || 45) * 60_000;
 
-  if (
-    (s.mode === 'on' || s.mode === 'off') &&
-    s.test_since === null && // у тестовому режимі запити не оновлюють last_seen — це не офлайн
-    !s.detector_offline &&
-    s.last_seen !== null &&
-    now - s.last_seen > offlineAfter
-  ) {
-    // Без повідомлень (ні в канал, ні власнику) — стан видно внизу закріпленого повідомлення
-    await updateState(db, { detector_offline: 1 });
-  }
+  await checkSilence(ctx);
+  const s = await getState(db);
 
   // Не дати забути тестовий режим: через 1 год, далі кожні 3 год
   if (s.test_since !== null) {
@@ -43,12 +38,13 @@ export async function runCron(ctx: Ctx): Promise<void> {
       await updateState(db, { test_reminded_at: now });
       await notifyOwner(
         ctx,
-        `🧪 Тестовий режим увімкнено вже ${formatDuration(now - s.test_since)} — запити телефона не записуються.\n` +
+        `🧪 Тестовий режим увімкнено вже ${formatDuration(now - s.test_since)} — ping плати не змінюють стан світла.\n` +
           'Вимкнути: /testStop',
       );
     }
   }
 
+  if (opts.full === false) return;
   await refreshOutageMessage(ctx, s);
   await sendScheduledReports(ctx, s);
 

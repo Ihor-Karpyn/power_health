@@ -43,15 +43,7 @@ export async function renderStatus(ctx: Ctx, s: State, g: GroupInfo | null): Pro
     else lines.push('📅 Відключень за графіком не заплановано');
   }
 
-  // Унизу — стан детектора і заряд телефона (приходить з кожним heartbeat, раз на 15 хв)
-  if (s.last_seen !== null) {
-    const battery = s.battery !== null ? ` · 🔋 ${s.battery}%` : '';
-    lines.push(
-      s.detector_offline
-        ? `📱 Детектор не на зв'язку з ${formatTime(s.last_seen, tz, now)}${battery}`
-        : `📱 Детектор на зв'язку${battery}`,
-    );
-  }
+  // Рядка про детектор немає: плата живиться від розетки, тож «на зв'язку» = «світло є»
   lines.push(`🕐 Оновлено ${formatTime(now, tz, now)}`);
   return lines.join('\n');
 }

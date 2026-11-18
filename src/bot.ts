@@ -2,6 +2,7 @@ import { notifyOwner, type Ctx } from './env';
 import { formatDuration, formatTime } from './format';
 import { getState, updateState } from './state';
 import { fetchAddressOutage, fetchStreet, fetchStreets, findHouseKey, lineOf, linesOf, storedLines, toOutage, type DtekOutage } from './dtek';
+import { silenceMs } from './device';
 import { describeGroup, fetchGroup, loadConfiguredGroup, normalizeGroupKey } from './schedule';
 import { statsText } from './stats';
 import { inBackground, updatePinnedStatus } from './status-message';
@@ -10,8 +11,8 @@ import { type TgChat, type TgMessage, type TgUpdate, type TgUser } from './teleg
 const COMMANDS = [
   { command: 'status', description: 'Що зараз зі світлом' },
   { command: 'stats', description: 'Статистика: 7 днів і 12 місяців' },
-  { command: 'teststart', description: 'Тест макросів: запити телефона не пишуться, а приходять сюди' },
-  { command: 'teststop', description: 'Вимкнути тестовий режим' },
+  { command: 'teststart', description: 'Debug on' },
+  { command: 'teststop', description: 'Debug off' },
   { command: 'address', description: 'Адреса для даних ДТЕК, напр. /address вул. Хрещатик, 1' },
   { command: 'queue', description: 'Черга для графіка відключень, напр. /queue 20.1' },
   { command: 'help', description: 'Список команд' },
@@ -215,7 +216,7 @@ async function statusText(ctx: Ctx): Promise<string> {
   const lines: string[] = [];
 
   if (s.mode === null || s.mode_since === null) {
-    lines.push('❔ Стан ще невідомий: телефон ще нічого не надсилав');
+    lines.push('❔ Стан ще невідомий: плата ще нічого не надсилала');
   } else {
     const approx = s.mode_since_approx ? '≈ ' : '';
     const span = `${approx}${formatDuration(now - s.mode_since)} (з ${formatTime(s.mode_since, tz, now)})`;
@@ -225,13 +226,17 @@ async function statusText(ctx: Ctx): Promise<string> {
   }
 
   if (s.last_seen === null) {
-    lines.push("📱 Телефон ще не виходив на зв'язок");
+    lines.push("📟 Плата ще не виходила на зв'язок");
   } else {
-    const charging = s.phone_charging ? 'на зарядці' : 'не на зарядці';
-    const battery = s.battery !== null ? `, ${s.battery}%` : '';
-    lines.push(`📱 Телефон: ${charging}${battery}, на зв'язку ${formatDuration(now - s.last_seen)} тому`);
+    const silent = now - s.last_seen > silenceMs(ctx);
+    const details = [
+      s.device_rssi !== null ? `Wi-Fi ${s.device_rssi} dBm` : null,
+      s.device_fw ? `прошивка ${s.device_fw}` : null,
+      !silent && s.device_boot_ts !== null ? `працює ${formatDuration(now - s.device_boot_ts)}` : null,
+    ].filter(Boolean);
+    const head = silent ? `📟 Плата мовчить з ${formatTime(s.last_seen, tz, now)}` : "📟 Плата на зв'язку";
+    lines.push([head, ...details].join(' · '));
   }
-  if (s.detector_offline) lines.push("⚠️ Детектор не на зв'язку, дані можуть бути застарілими");
   if (s.dtek_street && s.dtek_house) {
     const res = await fetchAddressOutage(ctx, s.dtek_street, s.dtek_house, lineOf(s.schedule_group));
     lines.push(
@@ -258,8 +263,8 @@ async function statusText(ctx: Ctx): Promise<string> {
 }
 
 /**
- * Тестовий режим: стан і поточне відключення не чіпаємо, запити телефона не застосовуються —
- * лише дублюються власнику з розбором. Після /testStop перший heartbeat (з changed_at) відновить стан.
+ * Тестовий режим: стан і поточне відключення не чіпаємо, ping плати не застосовуються — власнику йде розбір
+ * ввімкнень плати й тиші. Після /testStop перший ping порівнюється зі станом як звичайно.
  */
 async function testStart(ctx: Ctx): Promise<string> {
   const now = ctx.now();
@@ -268,7 +273,7 @@ async function testStart(ctx: Ctx): Promise<string> {
   await updateState(ctx.db, { test_since: now, test_reminded_at: null });
   return (
     '🧪 Тестовий режим увімкнено.\n' +
-    'Запити телефона не записуються і не йдуть у канал — я пересилатиму їх сюди з розбором. ' +
+    'Ping плати не змінюють стан і нічого не шлють у канал — сюди прийде розбір, коли плата ввімкнеться або замовкне. ' +
     'Поточний стан і відключення не змінюються.\nВимкнути: /testStop'
   );
 }
@@ -277,10 +282,11 @@ async function testStop(ctx: Ctx): Promise<string> {
   const now = ctx.now();
   const s = await getState(ctx.db);
   if (s.test_since === null) return 'Тестовий режим і так вимкнено';
-  await updateState(ctx.db, { test_since: null, test_reminded_at: null });
+  // detector_offline скидаємо, щоб cron заново перевірив тишу вже по-справжньому
+  await updateState(ctx.db, { test_since: null, test_reminded_at: null, detector_offline: 0 });
   return (
     `✅ Тестовий режим вимкнено (тривав ${formatDuration(now - s.test_since)}).\n` +
-    'Наступний запит телефона оновить стан як звичайно; heartbeat із changed_at — з точним часом зміни.'
+    "Наступний ping плати оновить стан як звичайно (світло з'явилось — з часом ввімкнення плати)."
   );
 }
 

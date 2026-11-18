@@ -3,14 +3,17 @@ import type { Telegram } from './telegram';
 export interface Env {
   DB: D1Database;
   BOT_TOKEN: string;
-  /** Ключ, який телефон надсилає в заголовку X-Device-Key */
+  /** Ключ, який плата надсилає в заголовку X-Device-Key */
   DEVICE_SECRET: string;
   /** secret_token webhook'а Telegram + ключ для POST /admin/setup */
   WEBHOOK_SECRET: string;
   /** Єдина людина, яка може керувати ботом */
   OWNER_USER_ID: string;
   TIMEZONE: string;
-  OFFLINE_AFTER_MIN: string;
+  /** Тиша від плати (с), після якої вважаємо, що світло зникло */
+  SILENCE_OFF_SEC: string;
+  /** Як часто плата шле ping (с) — повертаємо їй у відповіді, щоб міняти без перепрошивки */
+  PING_INTERVAL_SEC: string;
   /** Відключення, коротші за стільки хвилин, стираються з історії та каналу */
   BLIP_MAX_MIN: string;
   /** Оператор за замовчуванням для /queue 20.1 (SvitloPulse operator id) */

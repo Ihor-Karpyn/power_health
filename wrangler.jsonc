@@ -4,8 +4,8 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-10-01",
   "observability": { "enabled": true },
-  // Перевірка «детектор на зв'язку» і нагадування про паузу
-  "triggers": { "crons": ["*/5 * * * *"] },
+  // Щохвилини — тиша від плати (світло зникло); решта (ДТЕК, графік, звіти, статус) — раз на 5 хв
+  "triggers": { "crons": ["* * * * *"] },
   "d1_databases": [
     {
       "binding": "DB",
@@ -17,8 +17,9 @@
   ],
   "vars": {
     "TIMEZONE": "Europe/Kyiv",
-    // Через скільки хвилин тиші вважати детектор офлайн (heartbeat щохвилини)
-    "OFFLINE_AFTER_MIN": "2",
+    // Плата шле ping кожні PING_INTERVAL_SEC с; тиша довша за SILENCE_OFF_SEC = світло зникло
+    "PING_INTERVAL_SEC": "10",
+    "SILENCE_OFF_SEC": "40",
     // Відключення, коротші за стільки хвилин, стираються з каналу та історії
     "BLIP_MAX_MIN": "5",
     // Оператор у SvitloPulse для команди /queue 20.1 (ДТЕК Київські електромережі)
