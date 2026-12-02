@@ -3,6 +3,7 @@ import { formatDuration, formatTime } from './format';
 import { getState, updateState } from './state';
 import { fetchAddressOutage, fetchStreet, fetchStreets, findHouseKey, lineOf, linesOf, storedLines, toOutage, type DtekOutage } from './dtek';
 import { silenceMs } from './device';
+import { dtekStatusText } from './dtek-status';
 import { describeGroup, fetchGroup, loadConfiguredGroup, normalizeGroupKey } from './schedule';
 import { statsText } from './stats';
 import { inBackground, updatePinnedStatus } from './status-message';
@@ -10,6 +11,7 @@ import { type TgChat, type TgMessage, type TgUpdate, type TgUser } from './teleg
 
 const COMMANDS = [
   { command: 'status', description: 'Status' },
+  { command: 'dtek', description: 'ДТЕК: відключення, аварійні, графіки' },
   { command: 'stats', description: 'Статистика: 7 днів і 12 місяців' },
   { command: 'teststart', description: 'Debug on' },
   { command: 'teststop', description: 'Debug off' },
@@ -55,6 +57,8 @@ export async function handleUpdate(ctx: Ctx, update: TgUpdate): Promise<void> {
   switch (parsed[1]!.toLowerCase()) {
     case 'status':
       return reply(await statusText(ctx));
+    case 'dtek':
+      return reply(await dtekStatusText(ctx));
     case 'stats':
       return notifyOwner(ctx, await statsText(ctx), { html: true });
     case 'teststart':
@@ -304,7 +308,7 @@ async function queue(ctx: Ctx, arg: string): Promise<string> {
       : 'Черга не задана. Напиши свою чергу з застосунку YASNO/ДТЕК, наприклад: /queue 20.1';
   }
   if (arg.toLowerCase() === 'off') {
-    await updateState(ctx.db, { schedule_group: null });
+    await updateState(ctx.db, { schedule_group: null, sched_sent: null, sched_emergency: null });
     return '📅 Графік вимкнено: у повідомленнях більше не буде часу за графіком';
   }
 
@@ -316,7 +320,8 @@ async function queue(ctx: Ctx, arg: string): Promise<string> {
       ? `⛔ Черги ${key} немає в SvitloPulse. Перевір номер у застосунку YASNO/ДТЕК`
       : '⛔ SvitloPulse зараз не відповідає, спробуй трохи пізніше';
   }
-  await updateState(ctx.db, { schedule_group: key });
+  // Інша черга — інші графіки: що надсилали раніше, вже не порівнюємо
+  if (key !== s.schedule_group) await updateState(ctx.db, { schedule_group: key, sched_sent: null, sched_emergency: null });
   return `✅ Черга ${key}\nЗараз: ${describeGroup(res.group, ctx.now(), ctx.env.TIMEZONE)}`;
 }
 

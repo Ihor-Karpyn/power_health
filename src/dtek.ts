@@ -160,7 +160,7 @@ export function linesOf(raw: RawHouse | undefined): string[] {
 export const storedLines = (houseLines: string | null): string[] => (houseLines ? (JSON.parse(houseLines) as string[]) : []);
 
 /** Додати до state.house_lines лінії, які щойно побачили (пише лише коли з'явилась нова) */
-async function rememberLines(ctx: Ctx, seen: string[]): Promise<void> {
+export async function rememberLines(ctx: Ctx, seen: string[]): Promise<void> {
   if (!seen.length) return;
   const row = await ctx.db.prepare('SELECT house_lines FROM state WHERE id = 1').first<{ house_lines: string | null }>();
   const known = storedLines(row?.house_lines ?? null);
@@ -171,7 +171,6 @@ async function rememberLines(ctx: Ctx, seen: string[]): Promise<void> {
 
 export type ConfiguredOutage = { ok: true; outage: DtekOutage | null } | { ok: false };
 
-/** Поточне відключення за адресою з /address. null — ДТЕК нічого не повідомляє. */
 /**
  * Поточне відключення за адресою з /address. null — ДТЕК нічого не повідомляє.
  *
@@ -188,21 +187,41 @@ export async function fetchAddressOutage(
 ): Promise<ConfiguredOutage> {
   const res = await fetchStreet(ctx, street);
   if (!res.ok) return { ok: false };
-  const tz = ctx.env.TIMEZONE;
-  const key = findHouseKey(res.houses, house);
-  const ownRaw = key ? res.houses[key] : undefined;
-  await rememberLines(ctx, linesOf(ownRaw));
+  const a = analyzeAddress(res.houses, house, line, ctx.env.TIMEZONE);
+  await rememberLines(ctx, a.ownLines);
+  return { ok: true, outage: a.outage };
+}
+
+export interface AddressAnalysis {
+  /** Будинок знайдено серед ключів вулиці */
+  found: boolean;
+  /** Запис самого будинку (може бути про іншу лінію) */
+  own: DtekOutage | null;
+  ownLines: string[];
+  /** Що вважаємо відключенням для нашої квартири (див. fetchAddressOutage) */
+  outage: DtekOutage | null;
+}
+
+export function analyzeAddress(
+  houses: Record<string, RawHouse>,
+  house: string,
+  line: string | null | undefined,
+  tz: string,
+): AddressAnalysis {
+  const key = findHouseKey(houses, house);
+  const ownRaw = key ? houses[key] : undefined;
+  const ownLines = linesOf(ownRaw);
   const own = toOutage(ownRaw, tz);
-  if (!line) return { ok: true, outage: own };
+  const base = { found: key !== null, own, ownLines };
+  if (!line) return { ...base, outage: own };
 
   // Наша лінія — головне: запис будинку беремо, лише якщо він про неї (або лінію не вказано).
   // Відключення іншої лінії будинку (напр. 23.1) нас не стосується — шукаємо по своїй.
-  const ownLines = linesOf(ownRaw);
-  if (own && (ownLines.length === 0 || ownLines.includes(line))) return { ok: true, outage: own };
+  if (own && (ownLines.length === 0 || ownLines.includes(line))) return { ...base, outage: own };
 
   const gpv = `GPV${line}`;
   const counts = new Map<string, { outage: DtekOutage; n: number }>();
-  for (const [k, raw] of Object.entries(res.houses)) {
+  for (const [k, raw] of Object.entries(houses)) {
     if (k === key || !(raw.sub_type_reason ?? []).includes(gpv)) continue;
     const o = toOutage(raw, tz);
     if (!o) continue;
@@ -212,7 +231,7 @@ export async function fetchAddressOutage(
     counts.set(id, entry);
   }
   const best = [...counts.values()].sort((a, b) => b.n - a.n)[0];
-  return { ok: true, outage: best ? { ...best.outage, line } : null };
+  return { ...base, outage: best ? { ...best.outage, line } : null };
 }
 
 /** Черга з /queue ("dtek-kem:20.1") → лінія "20.1" для пошуку по сусідніх будинках */

@@ -7,6 +7,7 @@ import {
   fetchGroup,
   fetchPlan,
   isEmergency,
+  mergeOff,
   midnightNote,
   offIntervals,
   tomorrowText,
@@ -14,6 +15,7 @@ import {
   warningText,
   type GroupInfo,
 } from './schedule';
+import { rememberSentSchedule, watchSchedule } from './schedule-watch';
 import { updatePinnedStatus } from './status-message';
 import { monthlyReport, weeklyReport } from './stats';
 
@@ -64,6 +66,7 @@ export async function runCron(ctx: Ctx, opts: { full?: boolean } = {}): Promise<
     group = res.ok ? res.group : null;
   }
   await rememberNextOutage(ctx, fresh, group);
+  await watchSchedule(ctx, fresh, group);
   await refreshWarning(ctx, fresh, group);
   await warnUpcomingOutage(ctx, fresh, group);
   await sendTomorrowSchedule(ctx, fresh);
@@ -133,6 +136,7 @@ async function sendTomorrowSchedule(ctx: Ctx, s: State): Promise<void> {
   if (plan.status !== 'published') return; // ще не опублікували — спробуємо за 5 хв
   await updateState(ctx.db, { tomorrow_sent_date: today });
   await notify(ctx, tomorrowText(plan.slots, `${pad(tomorrow.day)}.${pad(tomorrow.month)}`, s.schedule_group, tz));
+  await rememberSentSchedule(ctx, date, mergeOff(plan.slots));
 }
 
 /**

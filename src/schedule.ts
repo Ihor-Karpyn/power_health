@@ -61,7 +61,7 @@ export function offIntervals(g: GroupInfo): { start: number; end: number }[] {
   return mergeOff([...(g.today ?? []), ...(g.tomorrow ?? [])]);
 }
 
-function mergeOff(slots: Interval[]): { start: number; end: number }[] {
+export function mergeOff(slots: Interval[]): { start: number; end: number }[] {
   const list = slots
     .filter((i) => i.kind === 'off' || i.kind === 'maybe')
     .map((i) => ({ start: Date.parse(i.start), end: Date.parse(i.end) }))
@@ -85,13 +85,22 @@ export async function loadConfiguredGroup(ctx: Ctx): Promise<GroupInfo | null> {
   return res.ok ? res.group : null;
 }
 
-/** YYYY-MM-DD завтрашньої дати за місцевим часом */
-function tomorrowDate(now: number, tz: string): string {
-  const t = localDate(now, tz);
-  const d = localDate(zonedMidnight(t.year, t.month, t.day + 1, tz) + 12 * 3_600_000, tz);
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${d.year}-${p(d.month)}-${p(d.day)}`;
+const pad2 = (n: number) => String(n).padStart(2, '0');
+
+/** YYYY-MM-DD сьогоднішньої дати за місцевим часом */
+export function todayDate(now: number, tz: string): string {
+  const d = localDate(now, tz);
+  return `${d.year}-${pad2(d.month)}-${pad2(d.day)}`;
 }
+
+/** YYYY-MM-DD завтрашньої дати за місцевим часом */
+export function tomorrowDate(now: number, tz: string): string {
+  const t = localDate(now, tz);
+  return todayDate(zonedMidnight(t.year, t.month, t.day + 1, tz) + 12 * 3_600_000, tz);
+}
+
+/** "2026-11-06" → "06.11" */
+export const dateLabel = (date: string) => `${date.slice(8, 10)}.${date.slice(5, 7)}`;
 
 /**
  * Чи ще не опублікований графік на завтра. Порожній `tomorrow` у /groups неоднозначний
@@ -194,16 +203,33 @@ function hm(ms: number, tz: string, isEnd = false): string {
 
 /** Повідомлення «графік на завтра» */
 export function tomorrowText(slots: Interval[], dateLabel: string, group: string, tz: string): string {
-  const off = mergeOff(slots);
-  const title = `📅 Графік на завтра, ${dateLabel} (черга ${group.split(':')[1] ?? group})`;
+  return dayText(`📅 Графік на завтра, ${dateLabel} (черга ${groupLabel(group)})`, mergeOff(slots), tz);
+}
+
+/** "dtek-kem:20.1" → "20.1" */
+export const groupLabel = (group: string) => group.split(':')[1] ?? group;
+
+/** Заголовок + інтервали доби по рядку + сумарно */
+export function dayText(title: string, off: Span[], tz: string): string {
   if (off.length === 0) return `${title}\nВідключень за графіком не заплановано 🎉`;
   const total = off.reduce((sum, i) => sum + (i.end - i.start), 0);
   return [
     title,
-    ...off.map((i) => `🔴 ${hm(i.start, tz)}–${hm(i.end, tz, true)} (${formatDuration(i.end - i.start)})`),
+    ...off.map((i) => `🔴 ${spanText(i, tz)} (${formatDuration(i.end - i.start)})`),
     `Без світла за графіком: ${formatDuration(total)}`,
   ].join('\n');
 }
+
+export interface Span {
+  start: number;
+  end: number;
+}
+
+/** «21:30–24:00» */
+export const spanText = (i: Span, tz: string) => `${hm(i.start, tz)}–${hm(i.end, tz, true)}`;
+
+/** «08:00–12:00, 18:00–22:00» або «немає» */
+export const spansText = (off: Span[], tz: string) => (off.length ? off.map((i) => spanText(i, tz)).join(', ') : 'немає');
 
 /**
  * Попередження перед відключенням за графіком. `sentAt` — момент надсилання: від нього «через ~N хв»,

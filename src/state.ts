@@ -46,6 +46,10 @@ export interface State {
   device_fw: string | null;
   /** Найближчий початок відключення за графіком (ms), без аварійних; оновлює cron — для лампи через плату */
   next_outage_start: number | null;
+  /** Графіки, які бот надсилав у канал: JSON {"YYYY-MM-DD": [{start, end}]} — щоб помітити зміни */
+  sched_sent: string | null;
+  /** Аварійні відключення під час останньої перевірки (1/0, NULL — ще не дивились) */
+  sched_emergency: number | null;
 }
 
 export async function getState(db: D1Database): Promise<State> {

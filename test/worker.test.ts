@@ -997,6 +997,30 @@ describe('DTEK address data', () => {
       expect(ctx.sent()[0]).toContain(`⚡️ ДТЕК: ${STABILIZATION}\n🕦 Орієнтовне відновлення: до 18:30`);
     });
 
+    it('/dtek shows the outage on our line, the house record about the other line and the schedule', async () => {
+      ctx.dtekStreets[STREET]!['70/72'] = { ...house('Стабілізаційне відключення', '11:00 05.11.2026', '15:00 05.11.2026'), sub_type_reason: ['GPV23.1'] };
+      ctx.groups['dtek-kem:20.1'] = { ...ctx.groups['dtek-kem:20.1'], plan_status: 'emergency' };
+      ctx.plans['dtek-kem:20.1|2026-11-05'] = { status: 'emergency', slots: null };
+      ctx.plans['dtek-kem:20.1|2026-11-06'] = { status: 'applies', slots: [{ start: '2026-11-06T08:00:00+02:00', end: '2026-11-06T12:00:00+02:00', kind: 'off' }] };
+      ctx.advance(63 * MIN);
+      await command('/dtek');
+      expect(ctx.dm()).toEqual([
+        [
+          `🏠 ${STREET}, 70/72 · лінії 20.1, 23.1 · твоя 20.1`,
+          `🔴 ДТЕК бачить відключення на лінії 20.1: ${REPAIR}`,
+          '🕦 з 11:03, відновлення до 12:50',
+          'ℹ️ Запис будинку — про іншу лінію (23.1): Стабілізаційне відключення, з 11:00, відновлення до 15:00',
+          '',
+          '📅 Черга 20.1',
+          '⚠️ Аварійні відключення: графік не діє',
+          'Сьогодні, 05.11: аварійні, графіка немає',
+          'Завтра, 06.11: 08:00–12:00 (без світла 4 год)',
+          '📢 Графік на ці дні в канал не надсилався',
+        ].join('\n'),
+      ]);
+      expect(ctx.sent()).toEqual([]); // лише відповідь власнику
+    });
+
     it('remembers all lines of the house and shows ours in /status', async () => {
       await command('/status');
       expect(ctx.dm()[0]).toContain('🏠 Будинок: лінії 20.1, 23.1 · твоя: 20.1');
@@ -1039,6 +1063,57 @@ describe('DTEK address data', () => {
     await lightOff();
     expect(ctx.sent()).toHaveLength(1);
     expect(ctx.sent()[0]).not.toContain('ДТЕК');
+  });
+
+  it('/dtek shows the DTEK record for the address and the schedule', async () => {
+    ctx.groups['dtek-kem:20.1'] = {
+      key: 'dtek-kem:20.1', state: 'off', class: 'planned', plan_status: 'applies', restore_at: '2026-11-05T18:30:00+02:00',
+    };
+    ctx.plans['dtek-kem:20.1|2026-11-05'] = { status: 'applies', slots: [{ start: '2026-11-05T11:00:00+02:00', end: '2026-11-05T18:30:00+02:00', kind: 'off' }] };
+    await setAddress();
+    setHouse(house(STABILIZATION, '11:03 05.11.2026', '18:30 05.11.2026'));
+    await command('/dtek');
+    expect(ctx.dm()[0]).toBe(
+      [
+        `🏠 ${STREET}, 70/72 · лінії 20.1 · твоя 20.1`,
+        `🔴 ДТЕК бачить відключення: ${STABILIZATION}`,
+        '🕦 з 11:03, відновлення до 18:30',
+        '',
+        '📅 Черга 20.1',
+        '✅ Аварійних немає, діє графік',
+        '🕦 За графіком світла немає до 18:30',
+        'Сьогодні, 05.11: 11:00–18:30 (без світла 7 год 30 хв)',
+        'Завтра, 06.11: графік ще не опублікований',
+        '📢 Графік на ці дні в канал не надсилався',
+      ].join('\n'),
+    );
+
+    ctx.clear();
+    setHouse(house());
+    await command('/dtek');
+    expect(ctx.dm()[0]).toContain(`🏠 ${STREET}, 70/72 · лінії 20.1 · твоя 20.1\n🟢 ДТЕК не бачить відключення за адресою\n`);
+
+    ctx.clear();
+    ctx.dtekDown = true;
+    ctx.scheduleDown = true;
+    await command('/dtek');
+    expect(ctx.dm()[0]).toBe(
+      [
+        `🏠 ${STREET}, 70/72 · лінії 20.1 · твоя 20.1`,
+        '⛔ Сайт ДТЕК зараз не відповідає',
+        '',
+        '📅 Черга 20.1',
+        '⛔ SvitloPulse зараз не відповідає',
+        'Сьогодні, 05.11: SvitloPulse не відповів',
+        'Завтра, 06.11: SvitloPulse не відповів',
+        '📢 Графік на ці дні в канал не надсилався',
+      ].join('\n'),
+    );
+  });
+
+  it('/dtek asks for the address and the queue when they are not set', async () => {
+    await command('/dtek');
+    expect(ctx.dm()[0]).toBe('⚡️ Адреса для даних ДТЕК не задана: /address <вулиця>, <будинок>\n\n📅 Черга не задана: /queue 20.1');
   });
 
   it('/status shows what DTEK reports for the address', async () => {
@@ -1139,7 +1214,8 @@ describe('channel extras: warnings, tomorrow schedule, pinned status', () => {
       ctx.groups[KEY] = { ...ctx.groups[KEY], class: 'emergency', plan_status: 'emergency' };
       await lightOn();
       await cronAt(at(5, 21, 5));
-      expect(ctx.sent()).toEqual([]);
+      // Попередження немає — лише про те, що почались аварійні
+      expect(ctx.sent()).toEqual(['⚠️ Аварійні відключення (черга 20.1): графік не діє, час відновлення невідомий']);
     });
   });
 
@@ -1212,6 +1288,95 @@ describe('channel extras: warnings, tomorrow schedule, pinned status', () => {
       expect(ctx.sent()).toEqual([
         '📅 Графік на завтра, 06.11 (черга 20.1)\nВідключень за графіком не заплановано 🎉',
       ]);
+    });
+  });
+
+  describe('schedule updates in the channel', () => {
+    const plan = (...slots: object[]) => ({ status: 'applies', slots });
+
+    it('tells when a schedule it sent changes, but not about changes in the past', async () => {
+      ctx.plans[`${KEY}|2026-11-06`] = plan(slot('02:00', '08:30', 6), slot('11:00', '18:30', 6));
+      await cronAt(at(5, 22, 0));
+      expect(ctx.sent()[0]).toMatch(/^📅 Графік на завтра, 06\.11/);
+
+      ctx.plans[`${KEY}|2026-11-06`] = plan(slot('02:00', '08:30', 6), slot('11:00', '20:00', 6));
+      await cronAt(at(5, 23, 0));
+      expect(ctx.sent()).toEqual([
+        [
+          '📅 Графік на завтра, 06.11, змінився (черга 20.1)',
+          '🔴 02:00–08:30 (6 год 30 хв)',
+          '🔴 11:00–20:00 (9 год)',
+          'Без світла за графіком: 15 год 30 хв',
+          'Було: 02:00–08:30, 11:00–18:30',
+        ].join('\n'),
+      ]);
+      await cronAt(at(5, 23, 5));
+      expect(ctx.sent()).toEqual([]);
+
+      // Наступного дня це графік на сьогодні. Змінилось лише те, що вже минуло, — мовчимо
+      ctx.plans[`${KEY}|2026-11-06`] = plan(slot('01:00', '08:30', 6), slot('11:00', '20:00', 6));
+      await cronAt(at(6, 9, 0));
+      expect(ctx.sent()).toEqual([]);
+
+      ctx.plans[`${KEY}|2026-11-06`] = plan(slot('01:00', '08:30', 6), slot('12:00', '20:00', 6));
+      await cronAt(at(6, 9, 5));
+      expect(ctx.sent()).toEqual([
+        [
+          '📅 Графік на сьогодні змінився (черга 20.1)',
+          '🔴 01:00–08:30 (7 год 30 хв)',
+          '🔴 12:00–20:00 (8 год)',
+          'Без світла за графіком: 15 год 30 хв',
+          'Було: 01:00–08:30, 11:00–20:00',
+        ].join('\n'),
+      ]);
+    });
+
+    it('does not compare schedules it never sent', async () => {
+      ctx.plans[`${KEY}|2026-11-05`] = plan(slot('11:00', '18:30'));
+      await cronAt(at(5, 12, 0));
+      ctx.plans[`${KEY}|2026-11-05`] = plan(slot('11:00', '20:00'));
+      ctx.fetched.length = 0;
+      await cronAt(at(5, 12, 5));
+      expect(ctx.sent()).toEqual([]);
+      expect(ctx.fetched.some((u) => u.includes('/history/plan/'))).toBe(false);
+    });
+
+    it('tells when emergency outages start and end, then follows the schedule it announced', async () => {
+      await cronAt(at(5, 12, 0)); // перша перевірка — лише запам'ятовуємо
+      expect(ctx.sent()).toEqual([]);
+
+      ctx.groups[KEY] = { ...ctx.groups[KEY], plan_status: 'emergency' };
+      await cronAt(at(5, 12, 5));
+      expect(ctx.sent()).toEqual(['⚠️ Аварійні відключення (черга 20.1): графік не діє, час відновлення невідомий']);
+      await cronAt(at(5, 12, 10));
+      expect(ctx.sent()).toEqual([]);
+
+      ctx.groups[KEY] = { ...ctx.groups[KEY], plan_status: 'applies' };
+      await cronAt(at(5, 12, 15));
+      expect(ctx.sent()).toEqual([
+        '✅ Аварійні відключення скасовано, знову діє графік (черга 20.1)\n📅 Сьогодні за графіком: 11:00–18:30, 21:30–24:00',
+      ]);
+
+      ctx.plans[`${KEY}|2026-11-05`] = plan(slot('11:00', '18:30'), slot('20:00', '00:00', 5, 6));
+      await cronAt(at(5, 12, 20));
+      expect(ctx.sent()).toEqual([
+        [
+          '📅 Графік на сьогодні змінився (черга 20.1)',
+          '🔴 11:00–18:30 (7 год 30 хв)',
+          '🔴 20:00–24:00 (4 год)',
+          'Без світла за графіком: 11 год 30 хв',
+          'Було: 11:00–18:30, 21:30–24:00',
+        ].join('\n'),
+      ]);
+    });
+
+    it('starts over after the queue changes', async () => {
+      await cronAt(at(5, 12, 0));
+      ctx.groups[KEY] = { ...ctx.groups[KEY], plan_status: 'emergency' };
+      ctx.groups['dtek-kem:23.1'] = { ...ctx.groups[KEY], key: 'dtek-kem:23.1' };
+      await command('/queue 23.1');
+      await cronAt(at(5, 12, 5));
+      expect(ctx.sent()).toEqual([]); // нова черга одразу в аварійних — це не зміна
     });
   });
 
