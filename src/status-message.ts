@@ -26,12 +26,13 @@ export async function renderStatus(ctx: Ctx, s: State, g: GroupInfo | null): Pro
   if (s.mode === 'off') {
     const dtek = s.off_dtek ? (JSON.parse(s.off_dtek) as TrackedDtek) : null;
     const planned = g && !isEmergency(g) ? offIntervals(g).find((i) => i.start <= now && now < i.end) : undefined;
+    // Аварійні не скасовують час відновлення, який уже повідомив ДТЕК, — показуємо обидва
+    if (g && isEmergency(g)) lines.push('⚠️ Аварійні відключення, графік не діє');
     if (dtek?.end) lines.push(`🕦 ДТЕК: відновлення до ${formatTime(dtek.end, tz, now)}`);
     else if (planned) {
       const n = await note(planned.end);
       lines.push(`📅 За графіком: до ${formatEndTime(planned.end, tz, now)}${n ? ` (${n})` : ''}`);
     }
-    else if (g && isEmergency(g)) lines.push('⚠️ Аварійні відключення, графік не діє');
   } else if (s.mode === 'on' && g) {
     const next = offIntervals(g).find((i) => i.start > now);
     if (isEmergency(g)) lines.push('⚠️ Аварійні відключення, графік не діє');

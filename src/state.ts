@@ -48,7 +48,7 @@ export interface State {
   next_outage_start: number | null;
   /** Графіки, які бот надсилав у канал: JSON {"YYYY-MM-DD": [{start, end}]} — щоб помітити зміни */
   sched_sent: string | null;
-  /** Аварійні відключення під час останньої перевірки (1/0, NULL — ще не дивились) */
+  /** Не використовується: були окремі повідомлення про початок/кінець аварійних, користувач відмовився */
   sched_emergency: number | null;
 }
 

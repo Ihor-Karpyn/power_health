@@ -66,7 +66,7 @@ export async function runCron(ctx: Ctx, opts: { full?: boolean } = {}): Promise<
     group = res.ok ? res.group : null;
   }
   await rememberNextOutage(ctx, fresh, group);
-  await watchSchedule(ctx, fresh, group);
+  await watchSchedule(ctx, fresh);
   await refreshWarning(ctx, fresh, group);
   await warnUpcomingOutage(ctx, fresh, group);
   await sendTomorrowSchedule(ctx, fresh);

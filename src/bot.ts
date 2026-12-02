@@ -308,7 +308,7 @@ async function queue(ctx: Ctx, arg: string): Promise<string> {
       : 'Черга не задана. Напиши свою чергу з застосунку YASNO/ДТЕК, наприклад: /queue 20.1';
   }
   if (arg.toLowerCase() === 'off') {
-    await updateState(ctx.db, { schedule_group: null, sched_sent: null, sched_emergency: null });
+    await updateState(ctx.db, { schedule_group: null, sched_sent: null });
     return '📅 Графік вимкнено: у повідомленнях більше не буде часу за графіком';
   }
 
@@ -321,7 +321,7 @@ async function queue(ctx: Ctx, arg: string): Promise<string> {
       : '⛔ SvitloPulse зараз не відповідає, спробуй трохи пізніше';
   }
   // Інша черга — інші графіки: що надсилали раніше, вже не порівнюємо
-  if (key !== s.schedule_group) await updateState(ctx.db, { schedule_group: key, sched_sent: null, sched_emergency: null });
+  if (key !== s.schedule_group) await updateState(ctx.db, { schedule_group: key, sched_sent: null });
   return `✅ Черга ${key}\nЗараз: ${describeGroup(res.group, ctx.now(), ctx.env.TIMEZONE)}`;
 }
 

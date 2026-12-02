@@ -1214,8 +1214,7 @@ describe('channel extras: warnings, tomorrow schedule, pinned status', () => {
       ctx.groups[KEY] = { ...ctx.groups[KEY], class: 'emergency', plan_status: 'emergency' };
       await lightOn();
       await cronAt(at(5, 21, 5));
-      // Попередження немає — лише про те, що почались аварійні
-      expect(ctx.sent()).toEqual(['⚠️ Аварійні відключення (черга 20.1): графік не діє, час відновлення невідомий']);
+      expect(ctx.sent()).toEqual([]);
     });
   });
 
@@ -1341,42 +1340,27 @@ describe('channel extras: warnings, tomorrow schedule, pinned status', () => {
       expect(ctx.fetched.some((u) => u.includes('/history/plan/'))).toBe(false);
     });
 
-    it('tells when emergency outages start and end, then follows the schedule it announced', async () => {
-      await cronAt(at(5, 12, 0)); // перша перевірка — лише запам'ятовуємо
-      expect(ctx.sent()).toEqual([]);
-
+    it('sends nothing about emergency outages: only the pinned status shows them', async () => {
+      await cronAt(at(5, 12, 0));
       ctx.groups[KEY] = { ...ctx.groups[KEY], plan_status: 'emergency' };
       await cronAt(at(5, 12, 5));
-      expect(ctx.sent()).toEqual(['⚠️ Аварійні відключення (черга 20.1): графік не діє, час відновлення невідомий']);
-      await cronAt(at(5, 12, 10));
       expect(ctx.sent()).toEqual([]);
+      expect(pinnedTexts().at(-1)).toBe('🟢 Світло є ≈ 2 год 5 хв (з 10:00)\n⚠️ Аварійні відключення, графік не діє\n🕐 Оновлено 12:05');
 
       ctx.groups[KEY] = { ...ctx.groups[KEY], plan_status: 'applies' };
-      await cronAt(at(5, 12, 15));
-      expect(ctx.sent()).toEqual([
-        '✅ Аварійні відключення скасовано, знову діє графік (черга 20.1)\n📅 Сьогодні за графіком: 11:00–18:30, 21:30–24:00',
-      ]);
-
-      ctx.plans[`${KEY}|2026-11-05`] = plan(slot('11:00', '18:30'), slot('20:00', '00:00', 5, 6));
-      await cronAt(at(5, 12, 20));
-      expect(ctx.sent()).toEqual([
-        [
-          '📅 Графік на сьогодні змінився (черга 20.1)',
-          '🔴 11:00–18:30 (7 год 30 хв)',
-          '🔴 20:00–24:00 (4 год)',
-          'Без світла за графіком: 11 год 30 хв',
-          'Було: 11:00–18:30, 21:30–24:00',
-        ].join('\n'),
-      ]);
+      await cronAt(at(5, 12, 10));
+      expect(ctx.sent()).toEqual([]);
+      expect(pinnedTexts().at(-1)).toBe('🟢 Світло є ≈ 2 год 10 хв (з 10:00)\n📅 Наступне відключення: 21:30–06.11 02:00\n🕐 Оновлено 12:10');
     });
 
     it('starts over after the queue changes', async () => {
-      await cronAt(at(5, 12, 0));
-      ctx.groups[KEY] = { ...ctx.groups[KEY], plan_status: 'emergency' };
+      ctx.plans[`${KEY}|2026-11-06`] = plan(slot('02:00', '08:30', 6));
+      await cronAt(at(5, 22, 0));
       ctx.groups['dtek-kem:23.1'] = { ...ctx.groups[KEY], key: 'dtek-kem:23.1' };
+      ctx.plans['dtek-kem:23.1|2026-11-06'] = plan(slot('11:00', '18:30', 6));
       await command('/queue 23.1');
-      await cronAt(at(5, 12, 5));
-      expect(ctx.sent()).toEqual([]); // нова черга одразу в аварійних — це не зміна
+      await cronAt(at(5, 22, 5));
+      expect(ctx.sent()).toEqual([]); // графік іншої черги — не «зміна» того, що надсилали
     });
   });
 
@@ -1438,6 +1422,14 @@ describe('channel extras: warnings, tomorrow schedule, pinned status', () => {
       await cronAt(at(5, 11, 30));
       expect(pinnedTexts().at(-1)).toBe(
         '🔴 Світла немає 27 хв (з 11:03)\n🕦 ДТЕК: відновлення до 19:00\n🕐 Оновлено 11:30',
+      );
+
+      // Почались аварійні — час відновлення від ДТЕК лишається
+      ctx.groups[KEY] = { ...ctx.groups[KEY], plan_status: 'emergency' };
+      await cronAt(at(5, 11, 35));
+      expect(ctx.sent()).toEqual([]);
+      expect(pinnedTexts().at(-1)).toBe(
+        '🔴 Світла немає 32 хв (з 11:03)\n⚠️ Аварійні відключення, графік не діє\n🕦 ДТЕК: відновлення до 19:00\n🕐 Оновлено 11:35',
       );
     });
   });

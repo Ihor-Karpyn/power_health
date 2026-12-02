@@ -4,12 +4,10 @@ import {
   dayText,
   fetchPlan,
   groupLabel,
-  isEmergency,
   mergeOff,
   spansText,
   todayDate,
   tomorrowDate,
-  type GroupInfo,
   type Span,
 } from './schedule';
 import { getState, updateState, type State } from './state';
@@ -36,39 +34,17 @@ const ahead = (off: Span[], now: number) =>
 const same = (a: Span[], b: Span[]) => JSON.stringify(a) === JSON.stringify(b);
 
 /**
- * Раз на 5 хв (cron): повідомляє канал, коли
- * - почались або скінчились аварійні відключення (графік перестав / знову почав діяти);
- * - графік, який бот уже надсилав (на завтра — о 22:00, на сьогодні — після аварійних), змінився.
+ * Раз на 5 хв (cron): повідомляє канал, коли графік, який бот уже надсилав (на завтра — о 22:00), змінився.
  * Графіки, яких бот не надсилав, не порівнюємо: «змінилось» має сенс лише відносно того, що бачили підписники.
+ * Про аварійні окремих повідомлень немає (рішення користувача) — їх показує закріплений статус.
  */
-export async function watchSchedule(ctx: Ctx, s: State, g: GroupInfo | null): Promise<void> {
-  if (!s.schedule_group || !g) return; // SvitloPulse не відповів — нічого не стверджуємо
+export async function watchSchedule(ctx: Ctx, s: State): Promise<void> {
+  if (!s.schedule_group) return;
   const key = s.schedule_group;
   const now = ctx.now();
   const tz = ctx.env.TIMEZONE;
   const today = todayDate(now, tz);
   const queue = `черга ${groupLabel(key)}`;
-
-  const emergency = isEmergency(g) ? 1 : 0;
-  if (s.sched_emergency === null) {
-    // Перша перевірка (або нова черга) — лише запам'ятовуємо, без повідомлення
-    await updateState(ctx.db, { sched_emergency: emergency });
-  } else if (emergency !== s.sched_emergency) {
-    await updateState(ctx.db, { sched_emergency: emergency });
-    if (emergency) {
-      await notify(ctx, `⚠️ Аварійні відключення (${queue}): графік не діє, час відновлення невідомий`);
-    } else {
-      const off = mergeOff(g.today ?? []);
-      const rest = off.filter((i) => i.end > now);
-      await notify(
-        ctx,
-        `✅ Аварійні відключення скасовано, знову діє графік (${queue})\n` +
-          (rest.length ? `📅 Сьогодні за графіком: ${spansText(rest, tz)}` : '📅 Сьогодні відключень за графіком більше немає'),
-      );
-      await rememberSentSchedule(ctx, today, off);
-    }
-    return; // щойно написали про графік — зміни перевіримо наступного разу
-  }
 
   const sent = parseSent(s.sched_sent);
   for (const date of [today, tomorrowDate(now, tz)]) {
